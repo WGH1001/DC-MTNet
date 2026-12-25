@@ -225,24 +225,25 @@ $$\tilde{u}_t^{(s)} = u_t^{(s)} + \sum_{j \in \mathcal{T},\, j \neq t} \alpha_{j
 1. **同方差不确定性参数**：每个活跃任务维护可学习对数方差 $s_t = \log \sigma_t^2$，前向时安全钳位 $s_t^{\text{clip}} = \text{clamp}(s_t, -4.0, 4.0)$ 防止负值发散。
 2. **相对难易度/收敛速率因子**：每个 Epoch 结束记录各任务 EMA 平滑训练损失 $\bar{\mathcal{L}}_t(e)$；当 $e \ge 3$ 时计算相对下降速率 $r_t(e) = \frac{\bar{\mathcal{L}}_t(e-1)}{\bar{\mathcal{L}}_t(e-2) + \epsilon}$（下降越慢/越困难的任务 $r_t$ 越大），经温度 Softmax（$T_{\text{temp}} = 2.0$）归一化：
    $$\beta_t(e) = \frac{|\mathcal{T}| \cdot \exp(r_t(e) / T_{\text{temp}})}{\sum_{k \in \mathcal{T}} \exp(r_k(e) / T_{\text{temp}})}, \quad (\text{前 2 个 Epoch 预热期固定 } \beta_t = 1.0)$$
-3. **有效任务权重与总目标**：
-   $$w_t(e) = \frac{1}{2} \beta_t(e) e^{-s_t^{\text{clip}}}, \qquad \mathcal{L}_{\text{total}} = \sum_{t \in \mathcal{T}} \left(w_t(e) \mathcal{L}_t + \frac{1}{2} s_t^{\text{clip}}\right) + \lambda_{\text{orth}} \mathcal{L}_{\text{orth}}$$
+3. **有效任务权重与总目标（将 detached $\beta_t(e)$ 置于外层防止被 $s_t$ 抵消）**：
+   $$\mathcal{L}_{\text{UDW}} = \sum_{t \in \mathcal{T}} \beta_t(e) \cdot \left(\frac{1}{2} e^{-s_t^{\text{clip}}} \mathcal{L}_t + \frac{1}{2} s_t^{\text{clip}}\right), \qquad \mathcal{L}_{\text{total}} = \mathcal{L}_{\text{UDW}} + \lambda_{\text{orth}} \mathcal{L}_{\text{orth}}$$
+   > **数学解耦保证**：对 $s_t$ 求偏导 $\frac{\partial \mathcal{L}_{\text{UDW}}}{\partial s_t} = \frac{1}{2}\beta_t(e)\left(-e^{-s_t}\mathcal{L}_t + 1\right) = 0 \implies e^{s_t^*} = \mathcal{L}_t$，确保 $s_t$ 专注归一化各异构任务量纲，而 detached $\beta_t(e)$ 不会被 $s_t$ 自动吸收抵消，从而真正按相对收敛速率调制各任务的有效梯度权重 $w_t^{\text{eff}}(e) = \frac{1}{2}\beta_t(e)e^{-s_t^{\text{clip}}}$。
 
 ### 4.3 分层冲突感知幅值保持梯度矫正（`optim/grad_rectifier.py`）
 
 与全局拉平投影的 PCGrad [45] 不同，`LayerwiseGradRectifier` 按骨干 4 个 Stage 独立操作，精准区分**浅层纹理冲突（Stage 1–2）**与**深层语义冲突（Stage 3–4）**，同时消除梯度幅值萎缩：
 
-#### 单训练步执行流程（完整兼容 PyTorch AMP `GradScaler`）
+#### 单训练步执行流程（完整兼容 PyTorch AMP `GradScaler(init_scale=1024.0)`）
 
-1. **前向传播（`torch.amp.autocast('cuda')`）**：计算各活跃任务损失 $\{\mathcal{L}_t\}_{t \in \mathcal{T}}$、动态加权有效任务损失 $\tilde{\mathcal{L}}_t = w_t(e)\mathcal{L}_t + \frac{1}{2}s_t^{\text{clip}}$ 及 $\mathcal{L}_{\text{orth}}$。
+1. **前向传播（`torch.amp.autocast('cuda')`）**：计算各活跃任务损失 $\{\mathcal{L}_t\}_{t \in \mathcal{T}}$、动态加权有效任务损失 $\tilde{\mathcal{L}}_t = \beta_t(e)\left(\frac{1}{2} e^{-s_t^{\text{clip}}}\mathcal{L}_t + \frac{1}{2}s_t^{\text{clip}}\right)$ 及 $\mathcal{L}_{\text{orth}}$。
 2. **逐任务共享梯度采集（兼容 `grad_accum_steps` 梯度累积）**：
    - 支持配置 `train.grad_accum_steps >= 1`（例如 Severstal `256×1024` 宽幅图在 24 GB 显存下使用 `batch_size=4, grad_accum_steps=4` 等效 `BS=16`）。
-   - 在每个 micro-batch 上将任务损失除以 `grad_accum_steps`，分别执行 `scaler.scale(L_tilde_t / accum).backward(retain_graph=True)`：
+   - 在每个 micro-batch 上将任务损失除以 `grad_accum_steps`，分别执行 `scaler.scale(L_tilde_t / accum).backward(retain_graph=(idx < len(tasks) - 1))`（仅前 $|\mathcal{T}|-1$ 个任务保留计算图，最后一个任务立即释放激活图以节省显存）：
      - 任务专属非共享参数（适配器、GCTI、任务头、$s_t$）的梯度直接跨 micro-batch 原地累加；
-     - 共享骨干 4 个 Stage 的每任务梯度在 CPU/GPU 缓冲区 `accum_stage_grads[t][s]`（`float32`）中按任务分别累加，随后清零骨干 `.grad`；
+     - 共享骨干 4 个 Stage 的每任务梯度在缓冲区 `accum_stage_grads[t][s]`（`float32`）中按任务分别累加，随后清零骨干 `.grad`；
    - 对纯适配器正则项 $\lambda_{\text{orth}}\mathcal{L}_{\text{orth}}$（仅涉及 $W_{\text{up}, t}^{(s)}$）单独 `backward()`，**零梯度传入共享骨干**；
    - 仅当抵达累积边界（`micro_step % grad_accum_steps == 0`）时，对完整的等效大批量任务梯度 `accum_stage_grads[t][s]` 执行下述逐 Stage 冲突检测、投影与幅值保持缩放并写回共享骨干 `.grad`，既不放大显存峰值，又保证投影统计的梯度信噪比与真实大 Batch 一致。
-   - *AMP 数值安全*：缩放因子 $S$ 对所有任务完全相同，在余弦相似度、投影系数与范数比中严格约去；若任意 $g_t^{(s)}$ 出现 `NaN/Inf`，跳过本步投影并原样写回，交由 `GradScaler.step()` 自动跳过更新并降尺度。
+   - *AMP 与近零梯度安全*：缩放因子 $S$ 对所有任务完全相同，在余弦相似度、投影系数与范数比中严格约去；若某任务梯度范数 $\|g_t^{(s)}\|_2 < 10^{-8}$ 则跳过投影；若任意 $g_t^{(s)}$ 出现 `NaN/Inf`，跳过本步投影并原样写回，交由 `GradScaler(init_scale=1024.0)` 自动跳过更新并降尺度。
 3. **逐 Stage 冲突检测、投影与幅值保持（对每个 $s \in \{1, 2, 3, 4\}$）**：
    - 记录两两原始梯度余弦相似度 $\cos\theta_{ij}^{(s)} = \frac{\langle g_i^{(s)}, g_j^{(s)} \rangle}{\|g_i^{(s)}\|_2 \|g_j^{(s)}\|_2 + \epsilon}$ 以及冲突发生率 $\mathbb{I}(\cos\theta_{ij}^{(s)} < 0)$（用于机理诊断绘图）。
    - 随机打乱任务顺序（消除任务先后次序偏置）；对每个任务 $i$，令 $\hat{g}_i^{(s)} \leftarrow g_i^{(s)}$，遍历其余任务 $j \neq i$：

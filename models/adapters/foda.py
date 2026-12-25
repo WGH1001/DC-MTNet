@@ -18,8 +18,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from models.adapters.haar_dwt import HaarDWT2D, HaarIDWT2D
+from models.baselines.attentions import AttentionTaskAdapter
 
 DEFAULT_STRIP_KERNELS: Tuple[int, int, int, int] = (11, 11, 7, 5)
+SUPPORTED_ADAPTER_TYPES = ("foda", "none", "residual", "se", "eca", "cbam", "ca", "simam")
 
 
 def compute_stage_rank(base_rank: int, in_channels: int) -> int:
@@ -286,29 +288,36 @@ class MultiTaskAdapterBank(nn.Module):
         self.orth_weight = float(orth_weight)
         self.stage_ranks = [compute_stage_rank(self.base_rank, c) for c in self.in_channels]
 
-        if self.adapter_type not in ("foda", "none"):
+        if self.adapter_type not in SUPPORTED_ADAPTER_TYPES:
             raise ValueError(
-                f"MultiTaskAdapterBank supports 'foda' or 'none' in Phase 2, got '{adapter_type}'"
+                f"MultiTaskAdapterBank supports {SUPPORTED_ADAPTER_TYPES}, got '{adapter_type}'"
             )
 
         self.stage_adapters = nn.ModuleList()
         self.stage_gcti = nn.ModuleList()
 
-        if self.adapter_type == "foda":
+        if self.adapter_type != "none":
             for s_idx, c_s in enumerate(self.in_channels):
                 r_s = self.stage_ranks[s_idx]
                 k_s = int(strip_kernels[s_idx])
                 per_task = nn.ModuleDict()
                 for t in self.tasks:
-                    if t == "cls":
-                        per_task[t] = SemanticAwareAdapter(in_channels=c_s, rank=r_s)
+                    if self.adapter_type == "foda":
+                        if t == "cls":
+                            per_task[t] = SemanticAwareAdapter(in_channels=c_s, rank=r_s)
+                        else:
+                            per_task[t] = FODAAdapter(
+                                in_channels=c_s,
+                                rank=r_s,
+                                strip_kernel=k_s,
+                                use_haar=use_haar,
+                                use_strip=use_strip,
+                            )
                     else:
-                        per_task[t] = FODAAdapter(
+                        per_task[t] = AttentionTaskAdapter(
                             in_channels=c_s,
                             rank=r_s,
-                            strip_kernel=k_s,
-                            use_haar=use_haar,
-                            use_strip=use_strip,
+                            attn_type=self.adapter_type,
                         )
                 self.stage_adapters.append(per_task)
                 if self.use_gcti:

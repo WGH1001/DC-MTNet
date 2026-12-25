@@ -69,7 +69,7 @@ DC-MTNet/
 - [x] **Phase 0**：对齐文献综述定稿，完成项目骨架与 [`DESIGN.md`](./DESIGN.md) 设计规范
 - [x] **Phase 1**：统一数据管线（`utils/seed.py`、`utils/config.py`、`data/mask_to_box.py`、`data/parsers.py`、`scripts/generate_splits.py`、`data/datasets.py`、`data/corruptions.py`）+ 5 数据集真实压缩包只读核验与全量单元测试
 - [x] **Phase 2**：四大骨干接口 + FODA 适配器（2D Haar DWT + Strip DWConv + $W_{\text{up}}$ 通道子空间正交 + GCTI）+ 三任务解码头 + `mtl_net.py` + RTX 3050 Ti AMP 1-batch 前向/反向 Dry-Run 与全量单元测试
-- [ ] **Phase 3**：分层冲突梯度矫正（LCGR，支持 `grad_accum_steps`）+ 动态加权（UDW）+ SOTA 基线库 + AMP 训练/评测/诊断引擎
+- [x] **Phase 3**：三任务不平衡感知损失（含全无缺陷 Batch 防护）+ 分层冲突梯度矫正（LCGR，支持 `grad_accum_steps` 与近零/非有限防护）+ 修正公式 UDW + SOTA 架构与优化基线库 + 全指标/统计检验 + AMP 训练（无损 `--resume`）/评测/机理诊断引擎与全量单元测试
 - [ ] **Phase 4**：Featurize 云端部署脚本 + NEU-Seg / KolektorSDD2 首批验证 + 5 数据集全量 7 大实验推进
 
 ## 本地验证与数据划分快速命令
