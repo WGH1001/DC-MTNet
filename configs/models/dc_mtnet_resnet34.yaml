@@ -1,0 +1,23 @@
+# DC-MTNet Model Configuration (ResNet34 + FODA + 3-Task Heads)
+model:
+  name: "dc_mtnet"
+  backbone: "resnet34"
+  pretrained: true
+  tasks: ["cls", "seg", "det"]
+  adapter:
+    type: "foda"
+    rank: 32                         # 3-task FODA + GCTI ratio = 1.52% (< 5%)
+    strip_kernels: [11, 11, 7, 5]
+    use_haar: true
+    use_strip: true
+    use_gcti: true
+    orth_weight: 0.05
+  heads:
+    cls:
+      hidden_dim: 256
+      dropout: 0.2
+    seg:
+      fpn_dim: 128
+    det:
+      fpn_dim: 128
+      use_mask_guided_assign: false
