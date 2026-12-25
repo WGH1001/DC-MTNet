@@ -1,0 +1,26 @@
+# KolektorSDD2 Dataset Configuration (Verified against KolektorSDD2.zip)
+data:
+  name: "kolektor_sdd2"
+  root: "/home/featurize/data/KolektorSDD2"
+  split_file: "data/splits/kolektor_sdd2_seed42.json"
+  has_mask: true
+  cls_mode: "binary"                  # 0=normal, 1=defect (~1:9 imbalance -> BCE with pos_weight)
+  num_cls_classes: 1
+  num_seg_classes: 1                  # Binary foreground mask (sigmoid + Focal + SoftDice)
+  num_det_classes: 1                  # 0=defect
+  class_names: ["defect"]
+  mask_threshold: 128                 # Clean {0, 255} binary PNG masks
+  input_size: [512, 256]              # [H, W] portrait aspect ratio matching native ~638x230
+  val_ratio: 0.15                     # Official test (1004) untouched; official train (2331) stratified 85/15
+  cls_pos_weight: 8.5                 # Approx neg/pos ratio (2085/246)
+  morph_box:
+    close_kernel: 3
+    min_area_px: 12
+    min_box_side: 2
+    merge_distance_px: 4
+    merge_containment_thresh: 0.70
+
+train:
+  epochs: 100
+  batch_size: 8
+  grad_accum_steps: 2

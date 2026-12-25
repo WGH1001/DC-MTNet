@@ -1,0 +1,33 @@
+# PKU-Market-PCB Dataset Configuration (Optional 5th Cross-Material Dataset, Verified against PKU-Market-PCB.zip)
+data:
+  name: "pku_pcb"
+  root: "/home/featurize/data/PKU-Market-PCB"
+  split_file: "data/splits/pku_pcb_seed42.json"
+  has_mask: false                     # Detection + Classification only; seg & mask-guided assign auto-disabled
+  cls_mode: "multiclass"              # Single-label 6 classes (verified 0 multi-class images)
+  num_cls_classes: 6
+  num_seg_classes: 0
+  num_det_classes: 6
+  class_names:
+    - "missing_hole"
+    - "mouse_bite"
+    - "open_circuit"
+    - "short"
+    - "spur"
+    - "spurious_copper"
+  input_size: [512, 768]              # [H, W] landscape aspect ratio matching native ~2000x3000
+  board_split:
+    strategy: "board_disjoint"        # Strictly 6 train / 2 val / 2 test PCB boards (ZERO board overlap)
+    num_val_boards: 2
+    num_test_boards: 2
+
+model:
+  tasks: ["cls", "det"]
+  heads:
+    det:
+      use_mask_guided_assign: false
+
+train:
+  epochs: 120
+  batch_size: 8
+  grad_accum_steps: 2

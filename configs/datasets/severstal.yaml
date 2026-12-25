@@ -1,0 +1,25 @@
+# Severstal Steel Defect Dataset Configuration (Verified against severstal-steel-defect-detection.zip)
+data:
+  name: "severstal"
+  root: "/home/featurize/data/severstal-steel-defect-detection"
+  split_file: "data/splits/severstal_seed42.json"
+  has_mask: true
+  cls_mode: "multilabel"              # 4-class multi-label BCE (includes 5,902 defect-free all-zero images)
+  num_cls_classes: 4
+  num_seg_classes: 5                  # 0=background, 1..4=defect classes (verified 0 overlapping RLE pixels)
+  num_det_classes: 4                  # 0..3 foreground defect classes
+  class_names: ["class_1", "class_2", "class_3", "class_4"]
+  native_size: [256, 1600]            # [H, W]
+  input_size: [256, 1024]             # [H, W] preserving wide aspect ratio
+  split_ratios: [0.70, 0.15, 0.15]    # Multi-label combo stratified (rare combos folded cleanly)
+  morph_box:
+    close_kernel: 5
+    min_area_px: 32
+    min_box_side: 2
+    merge_distance_px: 4
+    merge_containment_thresh: 0.70
+
+train:
+  epochs: 55
+  batch_size: 4                       # 24GB VRAM friendly for 256x1024 with grad_accum_steps=4 -> eff BS=16
+  grad_accum_steps: 4

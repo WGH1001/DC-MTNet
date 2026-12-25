@@ -1,0 +1,35 @@
+# Python & Test Caches
+__pycache__/
+*.py[cod]
+*.pyc
+*$py.class
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+
+# IDEs & OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Raw & Unpacked Datasets (keep data/splits/*.json tracked!)
+*.zip
+*.tar
+*.gz
+data/raw/
+data/extracted/
+.cache_inspect/
+
+# Training Outputs, Logs & Checkpoints
+outputs/*
+!outputs/.gitkeep
+checkpoints/
+*.pth
+*.pt
+*.ckpt
+*.onnx
+runs/
+tensorboard/
