@@ -157,7 +157,13 @@ class DetectionMeter:
             return {"mAP50": 0.0, "mAP50_95": 0.0, "AR100": 0.0, "backend": "pycocotools"}
 
         categories = [{"id": c + 1, "name": f"cls_{c}"} for c in range(self.num_classes)]
-        gt_dict = {"images": images, "annotations": annotations, "categories": categories}
+        gt_dict = {
+            "info": {},
+            "licenses": [],
+            "images": images,
+            "annotations": annotations,
+            "categories": categories,
+        }
 
         # Strictly silent pycocotools invocation (suppresses verbose stdout tables)
         with contextlib.redirect_stdout(io.StringIO()):

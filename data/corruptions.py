@@ -169,18 +169,25 @@ CORRUPTION_REGISTRY: Dict[str, Callable[[np.ndarray, int, int, int], np.ndarray]
 }
 
 
+class CorruptionCallable:
+    """Top-level picklable Industrial-C corruption transform safe across fork and spawn workers."""
+
+    def __init__(self, corruption_type: str, severity: int, base_seed: int = 42) -> None:
+        if corruption_type not in CORRUPTION_REGISTRY:
+            raise ValueError(f"Unknown corruption '{corruption_type}'. Available: {CORRUPTION_TYPES}")
+        self.corruption_type = str(corruption_type)
+        self.severity = _check_severity(severity)
+        self.base_seed = int(base_seed)
+
+    def __call__(self, img_rgb: np.ndarray, sample_idx: int) -> np.ndarray:
+        fn = CORRUPTION_REGISTRY[self.corruption_type]
+        return fn(img_rgb, self.severity, sample_idx, self.base_seed)
+
+
 def build_corruption_fn(
     corruption_type: str,
     severity: int,
     base_seed: int = 42,
-) -> Callable[[np.ndarray, int], np.ndarray]:
-    """Build a deterministic per-sample corruption hook for IndustrialMultiTaskDataset."""
-    if corruption_type not in CORRUPTION_REGISTRY:
-        raise ValueError(f"Unknown corruption '{corruption_type}'. Available: {CORRUPTION_TYPES}")
-    sev = _check_severity(severity)
-    fn = CORRUPTION_REGISTRY[corruption_type]
-
-    def _apply(img_rgb: np.ndarray, sample_idx: int) -> np.ndarray:
-        return fn(img_rgb, sev, sample_idx, base_seed)
-
-    return _apply
+) -> CorruptionCallable:
+    """Build a deterministic, picklable per-sample corruption hook for IndustrialMultiTaskDataset."""
+    return CorruptionCallable(corruption_type=corruption_type, severity=severity, base_seed=base_seed)

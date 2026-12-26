@@ -9,6 +9,7 @@ import csv
 import json
 import math
 from pathlib import Path
+import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -59,6 +60,257 @@ def _extract_run_metrics(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 def _escape_latex(text: str) -> str:
     return text.replace("_", r"\_").replace("%", r"\%")
+
+
+def _is_fewshot_experiment(exp_name: str) -> bool:
+    low = str(exp_name).lower()
+    return low.startswith("e5_fewshot") or ("fewshot" in low)
+
+
+def _format_directional_sig(stars: str, mean_diff: float) -> str:
+    """Annotate statistical significance direction relative to reference (ref - other)."""
+    if not stars:
+        return ""
+    sign = "+" if mean_diff > 0 else ("-" if mean_diff < 0 else "")
+    return f"{sign}{stars}"
+
+
+def _infer_dataset_from_name(exp_name: str) -> str:
+    low = str(exp_name).lower()
+    for ds in ("neu_seg", "kolektor_sdd2", "magnetic_tile", "severstal", "pku_pcb"):
+        if ds in low:
+            return ds
+    return "unknown"
+
+
+def _aggregate_e4_industrial_c(
+    out_root: Path,
+    save_root: Path,
+    seed_set: Optional[set],
+) -> Tuple[List[Dict[str, Any]], Path, Path]:
+    """Scan industrial_c_summary.json files and export multi-seed mRR CSV & Markdown tables."""
+    ic_files = sorted(out_root.rglob("industrial_c_summary.json"))
+    groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+
+    for ic_path in ic_files:
+        try:
+            with ic_path.open("r", encoding="utf-8") as f:
+                payload = json.load(f)
+        except Exception:
+            continue
+
+        sibling_summary: Dict[str, Any] = {}
+        sib_path = ic_path.parent / "test_summary.json"
+        if sib_path.is_file():
+            try:
+                with sib_path.open("r", encoding="utf-8") as f:
+                    sibling_summary = json.load(f)
+            except Exception:
+                sibling_summary = {}
+
+        seed_val: Optional[int] = None
+        if "seed" in sibling_summary:
+            seed_val = int(sibling_summary["seed"])
+        elif "seed" in payload:
+            seed_val = int(payload["seed"])
+        else:
+            m = re.match(r"^seed_(\d+)$", ic_path.parent.name)
+            seed_val = int(m.group(1)) if m else 42
+
+        if seed_set is not None and seed_val not in seed_set:
+            continue
+
+        exp_name = str(
+            sibling_summary.get("experiment_name")
+            or payload.get("experiment_name")
+            or (ic_path.parent.parent.name if ic_path.parent.name.startswith("seed_") else ic_path.parent.name)
+        )
+        dataset = str(
+            sibling_summary.get("dataset")
+            or payload.get("dataset")
+            or _infer_dataset_from_name(exp_name)
+        )
+
+        mrr_by_task = payload.get("mRR_by_task") or {}
+        metrics: Dict[str, Any] = {
+            "mRR_composite": float(payload.get("mRR_composite", 0.0)),
+            "mRR_by_task": {
+                str(k): float(v)
+                for k, v in mrr_by_task.items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+            },
+        }
+        groups.setdefault((dataset, exp_name), []).append({"seed": seed_val, "metrics": metrics})
+
+    e4_entries: List[Dict[str, Any]] = []
+    for (dataset, exp_name), runs in sorted(groups.items()):
+        runs.sort(key=lambda r: r["seed"])
+        agg = summarize_multiseed([r["metrics"] for r in runs])
+        e4_entries.append(
+            {
+                "dataset": dataset,
+                "experiment_name": exp_name,
+                "seeds": [r["seed"] for r in runs],
+                "num_seeds": len(runs),
+                "aggregated": agg,
+            }
+        )
+
+    csv_path = save_root / "e4_industrial_c_summary.csv"
+    with csv_path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["dataset", "experiment_name", "num_seeds", "mRR_composite", "mRR_cls", "mRR_seg", "mRR_det"])
+        for e in e4_entries:
+            agg = e["aggregated"]
+            writer.writerow(
+                [
+                    e["dataset"],
+                    e["experiment_name"],
+                    e["num_seeds"],
+                    agg["mRR_composite"]["formatted"] if "mRR_composite" in agg else "-",
+                    agg["mRR_by_task.cls"]["formatted"] if "mRR_by_task.cls" in agg else "-",
+                    agg["mRR_by_task.seg"]["formatted"] if "mRR_by_task.seg" in agg else "-",
+                    agg["mRR_by_task.det"]["formatted"] if "mRR_by_task.det" in agg else "-",
+                ]
+            )
+
+    md_path = save_root / "e4_industrial_c_table.md"
+    md_lines = [
+        "# E4 Industrial-C Corruption Robustness Summary (mRR)",
+        "",
+        "| Dataset | Experiment | Seeds | mRR Composite | mRR Cls | mRR Seg | mRR Det |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for e in e4_entries:
+        agg = e["aggregated"]
+        md_lines.append(
+            "| "
+            + " | ".join(
+                [
+                    e["dataset"],
+                    e["experiment_name"],
+                    str(e["num_seeds"]),
+                    agg["mRR_composite"]["formatted"] if "mRR_composite" in agg else "-",
+                    agg["mRR_by_task.cls"]["formatted"] if "mRR_by_task.cls" in agg else "-",
+                    agg["mRR_by_task.seg"]["formatted"] if "mRR_by_task.seg" in agg else "-",
+                    agg["mRR_by_task.det"]["formatted"] if "mRR_by_task.det" in agg else "-",
+                ]
+            )
+            + " |"
+        )
+    md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    return e4_entries, csv_path, md_path
+
+
+def _aggregate_e6_efficiency(
+    out_root: Path,
+    save_root: Path,
+) -> Tuple[List[Dict[str, Any]], Path, Path]:
+    """Scan efficiency_profile.json files and export E6 efficiency CSV & Markdown tables."""
+    ef_files = sorted(out_root.rglob("efficiency_profile.json"))
+    profiles: List[Dict[str, Any]] = []
+
+    for ef_path in ef_files:
+        try:
+            with ef_path.open("r", encoding="utf-8") as f:
+                prof = json.load(f)
+        except Exception:
+            continue
+
+        if ef_path.parent.parent.name == "efficiency_profiles":
+            prof_name = ef_path.parent.name
+        else:
+            sib_path = ef_path.parent / "test_summary.json"
+            if sib_path.is_file():
+                try:
+                    sib = json.loads(sib_path.read_text(encoding="utf-8"))
+                    prof_name = f"{sib.get('experiment_name', ef_path.parent.parent.name)}/seed_{sib.get('seed', 42)}"
+                except Exception:
+                    prof_name = ef_path.parent.relative_to(out_root).as_posix()
+            else:
+                prof_name = ef_path.parent.relative_to(out_root).as_posix()
+
+        hw = prof.get("input_hw", [0, 0])
+        hw_str = f"{int(hw[0])}x{int(hw[1])}" if isinstance(hw, list) and len(hw) == 2 else str(hw)
+        flops_raw = prof.get("flops_g")
+        flops_val = float(flops_raw) if isinstance(flops_raw, (int, float)) and math.isfinite(float(flops_raw)) else None
+
+        profiles.append(
+            {
+                "profile": prof_name,
+                "input_hw": hw_str,
+                "total_params_m": float(prof.get("total_params_m", 0.0)),
+                "adapter_ratio_pct": float(prof.get("adapter_ratio_pct", 0.0)),
+                "flops_g": flops_val,
+                "flops_backend": str(prof.get("flops_backend", "unknown")),
+                "peak_vram_mb": float(prof.get("peak_vram_mb", 0.0)),
+                "latency_ms": float(prof.get("latency_ms", 0.0)),
+                "fps": float(prof.get("fps", 0.0)),
+                "path": str(ef_path),
+            }
+        )
+
+    profiles.sort(key=lambda r: (r["profile"], r["input_hw"]))
+
+    csv_path = save_root / "e6_efficiency_table.csv"
+    with csv_path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                "profile",
+                "input_hw",
+                "total_params_m",
+                "adapter_ratio_pct",
+                "flops_g",
+                "flops_backend",
+                "peak_vram_mb",
+                "latency_ms",
+                "fps",
+            ]
+        )
+        for p in profiles:
+            writer.writerow(
+                [
+                    p["profile"],
+                    p["input_hw"],
+                    f"{p['total_params_m']:.3f}",
+                    f"{p['adapter_ratio_pct']:.2f}",
+                    f"{p['flops_g']:.3f}" if p["flops_g"] is not None else "-",
+                    p["flops_backend"],
+                    f"{p['peak_vram_mb']:.1f}",
+                    f"{p['latency_ms']:.2f}",
+                    f"{p['fps']:.1f}",
+                ]
+            )
+
+    md_path = save_root / "e6_efficiency_table.md"
+    md_lines = [
+        "# E6 Inference Efficiency & Edge Deployment Benchmark",
+        "",
+        "| Profile | Input (HxW) | Params (M) | Adapter (%) | FLOPs (G) | Backend | Peak VRAM (MB) | Latency (ms) | FPS |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for p in profiles:
+        flops_str = f"{p['flops_g']:.3f}" if p["flops_g"] is not None else "-"
+        md_lines.append(
+            "| "
+            + " | ".join(
+                [
+                    p["profile"],
+                    p["input_hw"],
+                    f"{p['total_params_m']:.3f}",
+                    f"{p['adapter_ratio_pct']:.2f}%",
+                    flops_str,
+                    p["flops_backend"],
+                    f"{p['peak_vram_mb']:.1f}",
+                    f"{p['latency_ms']:.2f}",
+                    f"{p['fps']:.1f}",
+                ]
+            )
+            + " |"
+        )
+    md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    return profiles, csv_path, md_path
 
 
 def aggregate_outputs(
@@ -163,7 +415,12 @@ def aggregate_outputs(
         ref_stl = stl_refs.get((dataset, backbone), {})
         for e in entries:
             tasks = e["tasks"]
-            if len(tasks) >= 2 and all(t in ref_stl and abs(ref_stl[t]) > 1e-12 for t in tasks):
+            # Do not mix few-shot experiments with 100%-data STL baselines in Delta_m
+            if (
+                len(tasks) >= 2
+                and not _is_fewshot_experiment(e["experiment_name"])
+                and all(t in ref_stl and abs(ref_stl[t]) > 1e-12 for t in tasks)
+            ):
                 mtl_means: Dict[str, float] = {}
                 for t in tasks:
                     if t == "cls":
@@ -184,11 +441,12 @@ def aggregate_outputs(
                     ref_entry = e
                     break
         if ref_entry is None:
-            # Default: prefer main E1 DC-MTNet (foda + lcgr) with most seeds (>=2) before composite tie-break
+            # Default: prefer main full-data E1 DC-MTNet (foda + lcgr) with most seeds (>=2) before composite tie-break
             cands = [
                 e
                 for e in entries
                 if len(e["tasks"]) >= 2
+                and not _is_fewshot_experiment(e["experiment_name"])
                 and e["model_name"] == "dc_mtnet"
                 and e["adapter_type"] == "foda"
                 and e["rectifier_method"] == "lcgr"
@@ -206,24 +464,42 @@ def aggregate_outputs(
 
         if ref_entry is not None:
             ref_seeds = ref_entry["per_seed_composite"]
+            ref_tasks_key = ref_entry["tasks_key"]
+            ref_is_fewshot = _is_fewshot_experiment(ref_entry["experiment_name"])
             for e in entries:
                 if e is ref_entry:
                     e["significance_vs_ref"] = {"is_reference": True}
+                    continue
+                # Restrict paired significance testing strictly to matched task subsets and full-data runs
+                if e["tasks_key"] != ref_tasks_key or ref_is_fewshot or _is_fewshot_experiment(e["experiment_name"]):
                     continue
                 common_seeds = sorted(set(ref_seeds.keys()) & set(e["per_seed_composite"].keys()))
                 if len(common_seeds) >= 2:
                     vals_ref = [ref_seeds[s] for s in common_seeds]
                     vals_other = [e["per_seed_composite"][s] for s in common_seeds]
                     sig = paired_significance_test(vals_ref, vals_other)
+                    sig["sig_ttest_dir"] = _format_directional_sig(sig.get("sig_ttest", ""), float(sig["mean_diff"]))
+                    sig["sig_wilcoxon_dir"] = _format_directional_sig(
+                        sig.get("sig_wilcoxon", ""), float(sig["mean_diff"])
+                    )
                     sig["reference_experiment"] = ref_entry["experiment_name"]
                     sig["matched_seeds"] = common_seeds
                     e["significance_vs_ref"] = sig
+
+    # Aggregate E4 (Industrial-C) and E6 (Efficiency Profiling) artifacts
+    e4_entries, e4_csv_path, e4_md_path = _aggregate_e4_industrial_c(out_root, save_root, seed_set)
+    e6_profiles, e6_csv_path, e6_md_path = _aggregate_e6_efficiency(out_root, save_root)
 
     # 1. Save full structured JSON
     json_path = save_root / "aggregated_summary.json"
     with json_path.open("w", encoding="utf-8") as f:
         json.dump(
-            {"groups": group_entries, "stl_references": {f"{k[0]}|{k[1]}": v for k, v in stl_refs.items()}},
+            {
+                "groups": group_entries,
+                "stl_references": {f"{k[0]}|{k[1]}": v for k, v in stl_refs.items()},
+                "e4_industrial_c": e4_entries,
+                "e6_efficiency": e6_profiles,
+            },
             f,
             indent=2,
             ensure_ascii=False,
@@ -264,7 +540,7 @@ def aggregate_outputs(
             row.append(f"{sig['p_ttest']:.4f}" if "p_ttest" in sig else "-")
             p_w = sig.get("p_wilcoxon")
             row.append(f"{p_w:.4f}" if isinstance(p_w, float) and math.isfinite(p_w) else "-")
-            row.append(sig.get("sig_ttest", "REF" if sig.get("is_reference") else ""))
+            row.append(sig.get("sig_ttest_dir", sig.get("sig_ttest", "")) if not sig.get("is_reference") else "REF")
             writer.writerow(row)
 
     # 3. Save Markdown table
@@ -292,7 +568,7 @@ def aggregate_outputs(
     for e in group_entries:
         agg = e["aggregated"]
         sig = e.get("significance_vs_ref") or {}
-        sig_str = "REF" if sig.get("is_reference") else sig.get("sig_ttest", "")
+        sig_str = "REF" if sig.get("is_reference") else sig.get("sig_ttest_dir", sig.get("sig_ttest", ""))
         dm_str = f"{e['delta_m_pct']:+.2f}%" if e["delta_m_pct"] is not None else "-"
         vals = [
             e["dataset"],
@@ -326,8 +602,9 @@ def aggregate_outputs(
         agg = e["aggregated"]
         sig = e.get("significance_vs_ref") or {}
         star = ""
-        if sig.get("sig_ttest"):
-            star = f"$^{{{sig['sig_ttest']}}}$"
+        sig_dir = sig.get("sig_ttest_dir", sig.get("sig_ttest", ""))
+        if sig_dir:
+            star = f"$^{{{sig_dir}}}$"
 
         def _fmt(k: str) -> str:
             if k not in agg:
@@ -356,7 +633,8 @@ def aggregate_outputs(
     tex_path.write_text("\n".join(tex_lines) + "\n", encoding="utf-8")
 
     print(
-        f"[aggregate] Aggregated {len(group_entries)} experiment groups from {len(summary_files)} runs -> {save_root}"
+        f"[aggregate] Aggregated {len(group_entries)} experiment groups ({len(summary_files)} runs), "
+        f"{len(e4_entries)} E4 groups, {len(e6_profiles)} E6 profiles -> {save_root}"
     )
     return {
         "num_groups": len(group_entries),
@@ -364,7 +642,13 @@ def aggregate_outputs(
         "csv_path": str(csv_path),
         "md_path": str(md_path),
         "tex_path": str(tex_path),
+        "e4_csv_path": str(e4_csv_path),
+        "e4_md_path": str(e4_md_path),
+        "e6_csv_path": str(e6_csv_path),
+        "e6_md_path": str(e6_md_path),
         "groups": group_entries,
+        "e4_groups": e4_entries,
+        "e6_profiles": e6_profiles,
     }
 
 

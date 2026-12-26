@@ -1,11 +1,11 @@
 # ==============================================================================
-# DC-MTNet Dependencies (Python >= 3.10, PyTorch >= 2.2 / 2.5 with CUDA 12.1)
+# DC-MTNet Dependencies (Python >= 3.10, PyTorch >= 2.3 / 2.5 with CUDA 12.1)
 # Local Dev: Windows 11 + RTX 3050 Ti (Dry-Run & Unit Tests only)
 # Cloud Train: Featurize Linux + CUDA GPU (/home/featurize/work)
 # ==============================================================================
 
 # Core Deep Learning (install matching CUDA wheel separately if needed)
-torch>=2.2.0
+torch>=2.3.0
 torchvision>=0.17.0
 timm>=1.0.0
 

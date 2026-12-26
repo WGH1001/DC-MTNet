@@ -32,6 +32,13 @@ def compute_linear_cka(x: np.ndarray, y: np.ndarray, eps: float = 1e-12) -> floa
         return 0.0
     x_c = x_f - x_f.mean(axis=0, keepdims=True)
     y_c = y_f - y_f.mean(axis=0, keepdims=True)
+    # Linear CKA is strictly scale-invariant; pre-normalize by Frobenius norm to prevent ||X||^4 underflow/overflow
+    sx = float(np.linalg.norm(x_c, ord="fro"))
+    sy = float(np.linalg.norm(y_c, ord="fro"))
+    if sx <= eps or sy <= eps:
+        return 0.0
+    x_c = x_c / sx
+    y_c = y_c / sy
     cross = x_c.T @ y_c
     num = float(np.sum(cross * cross))
     norm_x = float(np.linalg.norm(x_c.T @ x_c, ord="fro"))

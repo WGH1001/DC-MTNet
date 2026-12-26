@@ -28,12 +28,37 @@ def seed_everything(seed: int = 42, deterministic: bool = True) -> None:
         torch.backends.cudnn.deterministic = False
         torch.backends.cudnn.benchmark = True
 
+    try:
+        import cv2
+
+        cv2.setNumThreads(0)
+    except ImportError:
+        pass
+
 
 def seed_worker(worker_id: int) -> None:
-    """Deterministic worker_init_fn for PyTorch DataLoader."""
+    """Deterministic worker_init_fn for PyTorch DataLoader (OpenCV & Albumentations fork-safe)."""
     worker_seed = torch.initial_seed() % (2**32)
     np.random.seed(worker_seed)
     random.seed(worker_seed)
+
+    try:
+        import cv2
+
+        cv2.setNumThreads(0)
+    except ImportError:
+        pass
+
+    worker_info = torch.utils.data.get_worker_info()
+    if worker_info is not None:
+        ds = worker_info.dataset
+        transform = getattr(ds, "transform", None)
+        if transform is not None and hasattr(transform, "set_seed"):
+            transform.set_seed(int(worker_seed))
+        elif hasattr(ds, "base_ds"):
+            base_tf = getattr(ds.base_ds, "transform", None)
+            if base_tf is not None and hasattr(base_tf, "set_seed"):
+                base_tf.set_seed(int(worker_seed))
 
 
 def make_generator(seed: int) -> torch.Generator:
@@ -41,6 +66,13 @@ def make_generator(seed: int) -> torch.Generator:
     gen = torch.Generator()
     gen.manual_seed(int(seed))
     return gen
+
+
+def _to_cpu_byte_tensor(t: Any) -> torch.Tensor:
+    """Coerce saved RNG state into a CPU uint8 ByteTensor as required by PyTorch RNG APIs."""
+    if isinstance(t, torch.Tensor):
+        return t.detach().cpu().to(dtype=torch.uint8)
+    return torch.tensor(t, dtype=torch.uint8, device="cpu")
 
 
 def get_rng_state() -> Dict[str, Any]:
@@ -62,11 +94,8 @@ def set_rng_state(state: Dict[str, Any]) -> None:
     if "numpy" in state:
         np.random.set_state(state["numpy"])
     if "torch_cpu" in state:
-        torch_cpu = state["torch_cpu"]
-        if not isinstance(torch_cpu, torch.ByteTensor):
-            torch_cpu = torch.tensor(torch_cpu, dtype=torch.uint8)
-        torch.set_rng_state(torch_cpu)
+        torch.set_rng_state(_to_cpu_byte_tensor(state["torch_cpu"]))
     if torch.cuda.is_available() and "torch_cuda_all" in state:
-        cuda_states = state["torch_cuda_all"]
+        cuda_states = [_to_cpu_byte_tensor(s) for s in state["torch_cuda_all"]]
         if len(cuda_states) == torch.cuda.device_count():
             torch.cuda.set_rng_state_all(cuda_states)

@@ -230,6 +230,8 @@ class TestEndToEndCLIClosedLoop(unittest.TestCase):
             self.assertTrue((diag_dir / "diagnostics_manifest.json").is_file())
             self.assertTrue((diag_dir / "grad_conflict_curves.png").is_file())
             self.assertTrue((diag_dir / "cka" / "cka_matrices.png").is_file())
+            self.assertTrue((diag_dir / "cka_baseline" / "cka_matrices.png").is_file())
+            self.assertTrue((diag_dir / "gcti_alphas.json").is_file())
             self.assertTrue((diag_dir / "failure_cases" / "failure_cases.json").is_file())
             self.assertGreaterEqual(len(list((diag_dir / "six_panel").glob("*.png"))), 1)
 
@@ -383,8 +385,20 @@ class TestFeaturizeScriptsIntegrity(unittest.TestCase):
             "e1_pku_pcb_stl_cls",
             "e1_pku_pcb_stl_det",
             "e1_pku_pcb_hard_sharing",
+            'for tag in "stl_cls" "hard_sharing"',
+            "stl_cls:configs/experiments/e1_stl_cls.yaml",
+            "dc_mtnet_convnext_512x256",
+            "dc_mtnet_convnext_256x1024",
         ):
-            self.assertIn(token, wave2_txt, f"Expected Phase 4.1 hotfix token missing in run_wave2_full.sh: {token}")
+            self.assertIn(token, wave2_txt, f"Expected hotfix token missing in run_wave2_full.sh: {token}")
+
+        wave1_txt = (FEATURIZE_DIR / "run_wave1_validate.sh").read_text(encoding="utf-8")
+        self.assertIn('${ds_args[@]+"${ds_args[@]}"}', wave1_txt)
+        self.assertIn('${resume_args[@]+"${resume_args[@]}"}', wave1_txt)
+
+        setup_txt = (FEATURIZE_DIR / "setup_env.sh").read_text(encoding="utf-8")
+        self.assertIn("JointMultiTaskTransform", setup_txt)
+        self.assertIn("1-box-label0", setup_txt)
 
 
 class TestPhase41HotfixRegressions(unittest.TestCase):
@@ -572,6 +586,354 @@ class TestPhase41HotfixRegressions(unittest.TestCase):
                         fp.write_bytes(b"mock")
             ok_dir, msg_dir = verify_split_dir(split_json, ds_direct, ds_key="neu_seg")
             self.assertTrue(ok_dir, f"Expected direct unpacked dir to pass: {msg_dir}")
+
+
+class TestPhase42PreCloudRegressions(unittest.TestCase):
+    def tearDown(self) -> None:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def test_cuda_resume_lossless_no_bytetensor_crash(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA unavailable")
+
+        from torch.utils.data import DataLoader
+        from data.datasets import SyntheticMultiTaskDataset, multitask_collate_fn
+        from engine.trainer import Trainer
+        from utils.seed import get_rng_state, set_rng_state
+
+        # Direct guard: set_rng_state must accept CUDA-located RNG byte tensors safely
+        raw_rng = get_rng_state()
+        cuda_rng = {
+            **raw_rng,
+            "torch_cpu": raw_rng["torch_cpu"].to("cuda"),
+            "torch_cuda_all": [s.to("cuda") for s in raw_rng["torch_cuda_all"]],
+        }
+        set_rng_state(cuda_rng)
+
+        cfg = load_config(EXP_CONFIG_DIR / "e1_neu_seg_dc_mtnet.yaml")
+        cfg["model"]["pretrained"] = False
+        cfg["model"]["backbone"] = "mobilenet_v3_large"
+        cfg["model"]["adapter"]["rank"] = 16
+        cfg["model"]["heads"]["cls"]["hidden_dim"] = 64
+        cfg["model"]["heads"]["seg"]["fpn_dim"] = 64
+        cfg["model"]["heads"]["det"]["fpn_dim"] = 64
+        cfg["train"]["epochs"] = 1
+        cfg["train"]["batch_size"] = 2
+        cfg["train"]["grad_accum_steps"] = 1
+        cfg["train"]["use_tensorboard"] = False
+
+        ds = SyntheticMultiTaskDataset(num_samples=2, input_size=(128, 128), seed=42)
+        loader = DataLoader(ds, batch_size=2, shuffle=False, collate_fn=multitask_collate_fn)
+        dev = torch.device("cuda")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "cuda_resume"
+            m1 = build_mtl_model(cfg)
+            t1 = Trainer(
+                model=m1,
+                loss_bundle=build_loss_bundle(cfg, m1.tasks),
+                weighter=build_task_weighter(cfg, m1.tasks),
+                rectifier=build_grad_rectifier(cfg, m1.tasks),
+                evaluator=build_evaluator(cfg, m1.tasks),
+                cfg=cfg,
+                output_dir=run_dir,
+                device=dev,
+            )
+            t1.fit(loader, loader)
+            self.assertTrue((run_dir / "last.pth").is_file())
+            self.assertEqual(t1.global_step, 1)
+
+            # Resume into epoch 2 on real CUDA device
+            cfg2 = {**cfg, "train": {**cfg["train"], "epochs": 2}}
+            m2 = build_mtl_model(cfg2)
+            t2 = Trainer(
+                model=m2,
+                loss_bundle=build_loss_bundle(cfg2, m2.tasks),
+                weighter=build_task_weighter(cfg2, m2.tasks),
+                rectifier=build_grad_rectifier(cfg2, m2.tasks),
+                evaluator=build_evaluator(cfg2, m2.tasks),
+                cfg=cfg2,
+                output_dir=run_dir,
+                device=dev,
+            )
+            summary = t2.fit(loader, loader, test_loader=loader, resume_path=run_dir / "last.pth")
+            self.assertEqual(t2.start_epoch, 1)
+            self.assertEqual(t2.global_step, 2)
+            self.assertIsNotNone(summary["test_metrics"])
+
+    def test_joint_transform_albumentations2_ndarray_outputs(self) -> None:
+        from data.datasets import JointMultiTaskTransform
+
+        class _MockAlbu2Compose:
+            def __init__(self) -> None:
+                self.last_seed = None
+
+            def set_random_seed(self, seed: int) -> None:
+                self.last_seed = seed
+
+            def __call__(self, image, bboxes, det_labels, mask=None):
+                b_np = np.asarray(bboxes, dtype=np.float32).reshape(-1, 4) if len(bboxes) > 0 else np.empty((0, 4), dtype=np.float32)
+                l_np = np.asarray(det_labels, dtype=np.int64) if len(det_labels) > 0 else np.empty((0,), dtype=np.int64)
+                return {"image": image, "mask": mask, "bboxes": b_np, "det_labels": l_np}
+
+        tf = JointMultiTaskTransform(input_size=(128, 128), is_train=True, use_albumentations=False)
+        mock_albu = _MockAlbu2Compose()
+        tf._albu = mock_albu
+        tf.set_seed(1234)
+        self.assertEqual(mock_albu.last_seed, 1234)
+
+        img = np.zeros((128, 128, 3), dtype=np.uint8)
+        mask = np.zeros((128, 128), dtype=np.uint8)
+
+        # Case 1: 0 boxes
+        _, _, b0, l0 = tf(img, mask, np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.int64))
+        self.assertEqual(b0.shape, (0, 4))
+        self.assertEqual(l0.shape, (0,))
+
+        # Case 2: 1 box with label=0 (would fail truthiness `if np.array([0])`!)
+        _, _, b1, l1 = tf(
+            img,
+            mask,
+            np.array([[10.0, 10.0, 50.0, 50.0]], dtype=np.float32),
+            np.array([0], dtype=np.int64),
+        )
+        self.assertEqual(b1.shape, (1, 4))
+        self.assertEqual(l1.tolist(), [0])
+
+        # Case 3: Multi-box (would raise ValueError on `if np.ndarray`!)
+        _, _, b2, l2 = tf(
+            img,
+            mask,
+            np.array([[10.0, 10.0, 40.0, 40.0], [60.0, 60.0, 110.0, 110.0]], dtype=np.float32),
+            np.array([0, 2], dtype=np.int64),
+        )
+        self.assertEqual(b2.shape, (2, 4))
+        self.assertEqual(l2.tolist(), [0, 2])
+
+    def test_corruption_callable_is_picklable_and_deterministic(self) -> None:
+        import pickle
+        from data.corruptions import CorruptionCallable, build_corruption_fn
+
+        fn = build_corruption_fn("gaussian_noise", severity=3, base_seed=42)
+        self.assertIsInstance(fn, CorruptionCallable)
+        restored = pickle.loads(pickle.dumps(fn))
+        img = np.full((64, 64, 3), 120, dtype=np.uint8)
+        out1 = fn(img, sample_idx=7)
+        out2 = restored(img, sample_idx=7)
+        self.assertTrue(np.array_equal(out1, out2))
+
+    def test_dataset_config_swap_does_not_leak_previous_dataset_fields(self) -> None:
+        cfg = train_cli.load_experiment_config(
+            config_path=str(EXP_CONFIG_DIR / "e1_kolektor_sdd2_dc_mtnet.yaml"),
+            dataset_config=str(REPO_ROOT / "configs" / "datasets" / "neu_seg.yaml"),
+        )
+        self.assertEqual(cfg["data"]["name"], "neu_seg")
+        self.assertEqual(cfg["data"]["cls_mode"], "multilabel")
+        self.assertNotIn("cls_pos_weight", cfg["data"])
+        self.assertNotIn("mask_threshold", cfg["data"])
+
+    def test_hard_sharing_cka_is_one_and_six_panel_prioritizes_defects(self) -> None:
+        from torch.utils.data import DataLoader
+        from data.datasets import SyntheticMultiTaskDataset, multitask_collate_fn
+
+        # 1) Hard-Sharing cross-task CKA must equal 1.0 on all off-diagonals
+        cfg = load_config(EXP_CONFIG_DIR / "e1_mtl_hard_sharing.yaml")
+        cfg["model"]["pretrained"] = False
+        cfg["model"]["backbone"] = "mobilenet_v3_large"
+        cfg["model"]["heads"]["cls"]["hidden_dim"] = 32
+        cfg["model"]["heads"]["seg"]["fpn_dim"] = 32
+        cfg["model"]["heads"]["det"]["fpn_dim"] = 32
+        hs_model = build_mtl_model(cfg).eval()
+
+        ds = SyntheticMultiTaskDataset(num_samples=4, input_size=(128, 128), seed=42)
+        loader = DataLoader(ds, batch_size=2, shuffle=False, collate_fn=multitask_collate_fn)
+        with tempfile.TemporaryDirectory() as tmp:
+            cka = DiagnosticsEngine.extract_and_plot_cka_matrices(
+                model=hs_model,
+                dataloader=loader,
+                device=torch.device("cpu"),
+                save_dir=Path(tmp) / "cka_hs",
+                max_batches=2,
+                use_amp=False,
+            )
+            for st_mat in cka["cka_summary"]["stages"].values():
+                arr = np.asarray(st_mat, dtype=np.float64)
+                self.assertEqual(arr.shape, (3, 3))
+                self.assertTrue(np.allclose(arr, np.ones((3, 3)), atol=1e-4), f"Expected all-1.0 Hard-Sharing CKA, got {arr}")
+
+        # 2) Six-panel selector skips leading normal samples and round-robins across defect classes
+        class _MockRecordDataset:
+            cls_mode = "multiclass_with_normal"
+
+            def __init__(self) -> None:
+                self.records = [
+                    {"cls_label": 0, "boxes": [], "det_labels": []},                 # idx 0: normal
+                    {"cls_label": 0, "boxes": [], "det_labels": []},                 # idx 1: normal
+                    {"cls_label": 1, "boxes": [[1, 1, 9, 9]], "det_labels": [0]},    # idx 2: class 0
+                    {"cls_label": 1, "boxes": [[1, 1, 9, 9]], "det_labels": [0]},    # idx 3: class 0
+                    {"cls_label": 2, "boxes": [[2, 2, 8, 8]], "det_labels": [1]},    # idx 4: class 1
+                    {"cls_label": 3, "boxes": [[3, 3, 9, 9]], "det_labels": [2]},    # idx 5: class 2
+                ]
+
+            def __len__(self) -> int:
+                return len(self.records)
+
+        chosen = diagnose.select_six_panel_indices(_MockRecordDataset(), target_n=4)
+        self.assertEqual(chosen, [2, 4, 5, 3])
+        # Fallback to normal samples only when fewer than target_n defects exist
+        chosen_all = diagnose.select_six_panel_indices(_MockRecordDataset(), target_n=6)
+        self.assertEqual(chosen_all, [2, 4, 5, 3, 0, 1])
+
+        # Verify real KolektorSDD2 split selects 6 defective samples (not 0/6 leading normals)
+        ksd_split = json.loads((REPO_ROOT / "data" / "splits" / "kolektor_sdd2_seed42.json").read_text(encoding="utf-8"))
+
+        class _KsdMock:
+            cls_mode = "binary"
+            records = ksd_split["splits"]["test"]
+
+            def __len__(self) -> int:
+                return len(self.records)
+
+        ksd_chosen = diagnose.select_six_panel_indices(_KsdMock(), target_n=6)
+        self.assertEqual(len(ksd_chosen), 6)
+        self.assertTrue(all(len(_KsdMock.records[i]["boxes"]) > 0 for i in ksd_chosen))
+
+    def test_aggregate_skips_cross_task_ttest_fewshot_delta_m_and_exports_e4_e6(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_root = Path(tmp) / "outputs"
+
+            def _write_run(exp: str, seed: int, tasks: list, model_name: str, adapter: str, rect: str, m: dict) -> Path:
+                run_dir = out_root / exp / f"seed_{seed}"
+                run_dir.mkdir(parents=True, exist_ok=True)
+                comp = compute_composite_score(m, tasks)
+                payload = {
+                    "experiment_name": exp,
+                    "dataset": "neu_seg",
+                    "model_name": model_name,
+                    "backbone": "convnext_tiny",
+                    "adapter_type": adapter,
+                    "weighting_method": "udw" if rect == "lcgr" else "equal",
+                    "rectifier_method": rect,
+                    "seed": seed,
+                    "tasks": tasks,
+                    "det_eval_backend": "pycocotools" if "det" in tasks else None,
+                    "best_composite_score": comp,
+                    "test_metrics": {**m, "composite_score": comp},
+                }
+                (run_dir / "test_summary.json").write_text(json.dumps(payload), encoding="utf-8")
+                return run_dir
+
+            for s, d in ((42, 0.0), (3407, 0.002), (2026, -0.002)):
+                _write_run("e1_neu_seg_stl_cls", s, ["cls"], "hard_sharing", "none", "none", {"cls": {"macro_f1": 0.80 + d}})
+                _write_run("e1_neu_seg_stl_seg", s, ["seg"], "hard_sharing", "none", "none", {"seg": {"fg_iou": 0.70 + d}})
+                _write_run("e1_neu_seg_stl_det", s, ["det"], "hard_sharing", "none", "none", {"det": {"mAP50": 0.60 + d}})
+                _write_run(
+                    "e2_tasks_cls_seg",
+                    s,
+                    ["cls", "seg"],
+                    "dc_mtnet",
+                    "foda",
+                    "lcgr",
+                    {"cls": {"macro_f1": 0.84 + d}, "seg": {"fg_iou": 0.73 + d}},
+                )
+                _write_run(
+                    "e5_fewshot10_neu_seg",
+                    s,
+                    ["cls", "seg", "det"],
+                    "dc_mtnet",
+                    "foda",
+                    "lcgr",
+                    {"cls": {"macro_f1": 0.65 + d}, "seg": {"fg_iou": 0.55 + d}, "det": {"mAP50": 0.45 + d}},
+                )
+                hs_dir = _write_run(
+                    "e1_neu_seg_hard_sharing",
+                    s,
+                    ["cls", "seg", "det"],
+                    "hard_sharing",
+                    "none",
+                    "none",
+                    {"cls": {"macro_f1": 0.78 + d}, "seg": {"fg_iou": 0.68 + d}, "det": {"mAP50": 0.58 + d}},
+                )
+                dc_dir = _write_run(
+                    "e1_neu_seg_dc_mtnet",
+                    s,
+                    ["cls", "seg", "det"],
+                    "dc_mtnet",
+                    "foda",
+                    "lcgr",
+                    {"cls": {"macro_f1": 0.88 + d * 1.1}, "seg": {"fg_iou": 0.77 + d * 1.1}, "det": {"mAP50": 0.66 + d * 1.1}},
+                )
+                _write_run(
+                    "e5_cross_domain_severstal_to_neu_seg",
+                    s,
+                    ["cls", "seg", "det"],
+                    "dc_mtnet",
+                    "foda",
+                    "lcgr",
+                    {"cls": {"macro_f1": 0.92 + d * 1.05}, "seg": {"fg_iou": 0.81 + d * 1.05}, "det": {"mAP50": 0.71 + d * 1.05}},
+                )
+
+                # Write E4 Industrial-C summaries
+                (hs_dir / "industrial_c_summary.json").write_text(
+                    json.dumps({"mRR_composite": 0.72 + d, "mRR_by_task": {"cls": 0.75 + d, "seg": 0.70 + d, "det": 0.71 + d}}),
+                    encoding="utf-8",
+                )
+                (dc_dir / "industrial_c_summary.json").write_text(
+                    json.dumps({"mRR_composite": 0.84 + d, "mRR_by_task": {"cls": 0.87 + d, "seg": 0.82 + d, "det": 0.83 + d}}),
+                    encoding="utf-8",
+                )
+
+            # Write E6 efficiency profiles
+            prof_dir = out_root / "efficiency_profiles" / "dc_mtnet_convnext"
+            prof_dir.mkdir(parents=True, exist_ok=True)
+            (prof_dir / "efficiency_profile.json").write_text(
+                json.dumps(
+                    {
+                        "input_hw": [256, 256],
+                        "total_params_m": 28.9,
+                        "adapter_ratio_pct": 1.50,
+                        "flops_g": 6.42,
+                        "flops_backend": "fvcore",
+                        "peak_vram_mb": 215.4,
+                        "latency_ms": 8.2,
+                        "fps": 122.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            agg = aggregate_results.aggregate_outputs(
+                outputs_dir=out_root, save_dir=Path(tmp) / "summary", seeds_filter=[42, 3407, 2026]
+            )
+            by_name = {g["experiment_name"]: g for g in agg["groups"]}
+
+            # 1-task STL & 2-task ablation must NOT receive paired t-test against 3-task ref
+            self.assertIsNone(by_name["e1_neu_seg_stl_cls"]["significance_vs_ref"])
+            self.assertIsNone(by_name["e2_tasks_cls_seg"]["significance_vs_ref"])
+            self.assertIsNotNone(by_name["e2_tasks_cls_seg"]["delta_m_pct"])
+
+            # Few-shot must NOT compute Delta_m vs 100% STL or paired t-test vs full-data ref
+            self.assertIsNone(by_name["e5_fewshot10_neu_seg"]["delta_m_pct"])
+            self.assertIsNone(by_name["e5_fewshot10_neu_seg"]["significance_vs_ref"])
+
+            # Directional significance: ref > Hard-Sharing => '+**'; ref < Cross-Domain => '-**'
+            self.assertEqual(by_name["e1_neu_seg_hard_sharing"]["significance_vs_ref"]["sig_ttest_dir"], "+**")
+            self.assertEqual(
+                by_name["e5_cross_domain_severstal_to_neu_seg"]["significance_vs_ref"]["sig_ttest_dir"], "-**"
+            )
+
+            # E4 & E6 tables exported cleanly
+            for key in ("e4_csv_path", "e4_md_path", "e6_csv_path", "e6_md_path"):
+                p = Path(agg[key])
+                self.assertTrue(p.is_file() and p.stat().st_size > 50, f"Missing/empty {key}")
+            e4_md = Path(agg["e4_md_path"]).read_text(encoding="utf-8")
+            self.assertIn("e1_neu_seg_dc_mtnet", e4_md)
+            self.assertIn("0.8400 ±", e4_md)
+            e6_md = Path(agg["e6_md_path"]).read_text(encoding="utf-8")
+            self.assertIn("dc_mtnet_convnext", e6_md)
+            self.assertIn("256x256", e6_md)
 
 
 if __name__ == "__main__":

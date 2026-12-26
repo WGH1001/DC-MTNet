@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import os
 from pathlib import Path
 import sys
@@ -209,7 +210,7 @@ def load_experiment_config(
     if dataset_config:
         ds_cfg = load_config(config_path=dataset_config)
         if "data" in ds_cfg:
-            cfg["data"] = deep_merge(cfg.get("data", {}), ds_cfg["data"])
+            cfg["data"] = copy.deepcopy(ds_cfg["data"])
         if "train" in ds_cfg:
             cfg["train"] = deep_merge(cfg.get("train", {}), ds_cfg["train"])
         if not bool(cfg.get("data", {}).get("has_mask", True)):

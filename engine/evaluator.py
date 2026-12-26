@@ -16,6 +16,7 @@ from metrics.cls_metrics import ClassificationMeter
 from metrics.det_metrics import DetectionMeter, count_missed_gt_boxes
 from metrics.mtl_summary import compute_composite_score, extract_primary_task_scores
 from metrics.seg_metrics import SegmentationMeter, compute_sample_fg_dice
+from utils.seed import seed_worker
 
 
 def _denormalize_tensor_to_rgb_u8(tensor_chw: torch.Tensor) -> np.ndarray:
@@ -150,9 +151,9 @@ class Evaluator:
                     if keep_vis_arrays:
                         rec["image_rgb"] = _denormalize_tensor_to_rgb_u8(batch["images"][i])
                         if gt_masks_np is not None:
-                            rec["gt_mask"] = gt_masks_np[i]
+                            rec["gt_mask"] = gt_masks_np[i].astype(np.uint8, copy=False)
                         if seg_preds_np is not None:
-                            rec["pred_mask"] = seg_preds_np[i]
+                            rec["pred_mask"] = seg_preds_np[i].astype(np.uint8, copy=False)
                         rec["gt_boxes"] = batch["det_boxes"][i].detach().cpu().numpy().reshape(-1, 4)
                         if decoded_preds is not None:
                             rec["pred_boxes"] = decoded_preds[i]["boxes"].detach().cpu().numpy().reshape(-1, 4)
@@ -203,7 +204,9 @@ class Evaluator:
                 batch_size=batch_size,
                 shuffle=False,
                 num_workers=num_workers,
+                pin_memory=torch.cuda.is_available(),
                 collate_fn=multitask_collate_fn,
+                worker_init_fn=seed_worker if num_workers > 0 else None,
             )
             clean_res = self.evaluate(model, clean_loader, device=device, use_amp=use_amp, amp_dtype=amp_dtype)
 
@@ -230,7 +233,9 @@ class Evaluator:
                         batch_size=batch_size,
                         shuffle=False,
                         num_workers=num_workers,
+                        pin_memory=torch.cuda.is_available(),
                         collate_fn=multitask_collate_fn,
+                        worker_init_fn=seed_worker if num_workers > 0 else None,
                     )
                     res = self.evaluate(model, loader, device=device, use_amp=use_amp, amp_dtype=amp_dtype)
                     corrupted_results[c_name][str(int(sev))] = res

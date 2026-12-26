@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """DC-MTNet data pipeline exports."""
 
-from data.corruptions import CORRUPTION_TYPES, SEVERITY_LEVELS, build_corruption_fn
+from data.corruptions import CORRUPTION_TYPES, SEVERITY_LEVELS, CorruptionCallable, build_corruption_fn
 from data.datasets import (
     IndustrialMultiTaskDataset,
     JointMultiTaskTransform,
@@ -22,6 +22,7 @@ from data.parsers import PARSER_REGISTRY, make_fewshot_train_subset, open_file_s
 __all__ = [
     "CORRUPTION_TYPES",
     "SEVERITY_LEVELS",
+    "CorruptionCallable",
     "build_corruption_fn",
     "IndustrialMultiTaskDataset",
     "JointMultiTaskTransform",

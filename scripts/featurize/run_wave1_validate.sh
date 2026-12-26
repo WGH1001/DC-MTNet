@@ -17,6 +17,7 @@ run_exp() {
   local ds_cfg="$3"
   local ds_root="$4"
   shift 4
+  local extra_ov=("$@")
   local run_dir="${OUT_BASE}/${exp_name}/seed_${SEED}"
 
   if [[ -f "${run_dir}/test_summary.json" ]]; then
@@ -40,11 +41,11 @@ run_exp() {
   echo "------------------------------------------------------------"
   python3 train.py \
     --config "${cfg_path}" \
-    "${ds_args[@]}" \
+    ${ds_args[@]+"${ds_args[@]}"} \
     --data-root "${ds_root}" \
     --output-dir "${run_dir}" \
-    --override "experiment.name=${exp_name}" "train.seed=${SEED}" "$@" \
-    "${resume_args[@]}"
+    --override "experiment.name=${exp_name}" "train.seed=${SEED}" ${extra_ov[@]+"${extra_ov[@]}"} \
+    ${resume_args[@]+"${resume_args[@]}"}
 }
 
 echo "==================== WAVE 1A: NEU-Seg (Seed ${SEED}) ===================="

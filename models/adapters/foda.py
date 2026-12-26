@@ -363,7 +363,15 @@ class MultiTaskAdapterBank(nn.Module):
             # Hard-Sharing: every active task directly receives the shared multi-scale pyramid
             task_feats = {t: list(shared_feats) for t in self.tasks}
             l_orth = torch.zeros((), device=device, dtype=torch.float32)
-            diag = {"decoupled_low_rank": None, "haar_high_freq": None} if return_diagnostics else None
+            diag = (
+                {
+                    "decoupled_low_rank": {t: [f.detach() for f in shared_feats] for t in self.tasks},
+                    "haar_high_freq": None,
+                    "gcti_alphas": [],
+                }
+                if return_diagnostics
+                else None
+            )
             return task_feats, l_orth, diag
 
         task_feats: Dict[str, List[torch.Tensor]] = {t: [] for t in self.tasks}

@@ -49,6 +49,27 @@ model = DCMTNet(backbone_name="mobilenet_v3_large", pretrained=False, tasks=["cl
 prof = profile_model_efficiency(model, input_hw=(128, 128), device=torch.device("cuda"), warmup=1, iters=3)
 assert prof["flops_backend"] == "fvcore" and prof["flops_g"] is not None, f"fvcore check failed: {prof}"
 print(f"fvcore      : OK (smoke FLOPs={prof['flops_g']:.3f} G, FPS={prof['fps']:.1f})")
+
+# Verify Albumentations 2.x JointMultiTaskTransform with 0 boxes, 1 box (label=0), and multi-box
+import numpy as np
+import albumentations as A
+from data.datasets import JointMultiTaskTransform
+
+tf = JointMultiTaskTransform(input_size=(256, 256), is_train=True, use_albumentations=True)
+assert tf._albu is not None, "Expected Albumentations backend to be active!"
+tf.set_seed(42)
+img_dummy = np.zeros((200, 200, 3), dtype=np.uint8)
+mask_dummy = np.zeros((200, 200), dtype=np.uint8)
+mask_dummy[20:80, 20:80] = 1
+for case_name, b_arr, l_arr in [
+    ("0-box", np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.int64)),
+    ("1-box-label0", np.array([[20.0, 20.0, 80.0, 80.0]], dtype=np.float32), np.array([0], dtype=np.int64)),
+    ("multi-box", np.array([[10.0, 10.0, 60.0, 60.0], [100.0, 100.0, 180.0, 180.0]], dtype=np.float32), np.array([0, 2], dtype=np.int64)),
+]:
+    oi, om, ob, ol = tf(img_dummy, mask_dummy, b_arr, l_arr)
+    assert oi.shape == (256, 256, 3) and om.shape == (256, 256), f"{case_name} shape mismatch"
+    assert ob.shape == (len(b_arr), 4) and ol.shape == (len(l_arr),), f"{case_name} box/label mismatch: {ob.shape}, {ol.shape}"
+print(f"albumentations: OK (version={A.__version__}, 0-box / 1-box label=0 / multi-box verified)")
 PY
 
 echo "[DC-MTNet] Running 1-epoch synthetic CLI dry-run smoke check..."

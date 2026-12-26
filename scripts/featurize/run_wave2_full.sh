@@ -239,7 +239,7 @@ done
 # ==============================================================================
 for ds in "neu_seg" "kolektor_sdd2" "magnetic_tile"; do
   ds_root="${DATA_ROOT}/${DS_FOLDER[${ds}]}"
-  for tag in "hard_sharing" "mtan" "opt_pcgrad" "dc_mtnet"; do
+  for tag in "stl_cls" "hard_sharing" "mtan" "opt_pcgrad" "dc_mtnet"; do
     exp_name="e1_${ds}_${tag}"
     for seed in "${SEEDS[@]}"; do
       run_dir="${OUT_BASE}/${exp_name}/seed_${seed}"
@@ -287,6 +287,9 @@ for cfg_tag in \
   "dc_mtnet_swin:configs/experiments/e1_backbone_swin_tiny.yaml" \
   "dc_mtnet_resnet34:configs/experiments/e1_backbone_resnet34.yaml" \
   "dc_mtnet_mobilenet:configs/experiments/e1_backbone_mobilenet_v3.yaml" \
+  "stl_cls:configs/experiments/e1_stl_cls.yaml" \
+  "stl_seg:configs/experiments/e1_stl_seg.yaml" \
+  "stl_det:configs/experiments/e1_stl_det.yaml" \
   "hard_sharing:configs/experiments/e1_mtl_hard_sharing.yaml" \
   "mtan:configs/experiments/e1_mtl_mtan.yaml" \
   "cross_stitch:configs/experiments/e1_mtl_cross_stitch.yaml"; do
@@ -299,6 +302,21 @@ for cfg_tag in \
       --output-dir "${out_sub}" \
       --override "model.pretrained=false" \
       --profile-only --profile-size 256 256 --profile-warmup 50 --profile-iters 200
+  fi
+done
+
+# Extra multi-aspect-ratio resolution profiles for DC-MTNet (KolektorSDD2 512x256 & Severstal 256x1024)
+for res_spec in \
+  "dc_mtnet_convnext_512x256:configs/experiments/e1_kolektor_sdd2_dc_mtnet.yaml:512:256" \
+  "dc_mtnet_convnext_256x1024:configs/experiments/e1_severstal_dc_mtnet.yaml:256:1024"; do
+  IFS=":" read -r tag cfg prof_h prof_w <<< "${res_spec}"
+  out_sub="${PROF_DIR}/${tag}"
+  if [[ ! -f "${out_sub}/efficiency_profile.json" ]]; then
+    python3 eval.py \
+      --config "${cfg}" \
+      --output-dir "${out_sub}" \
+      --override "model.pretrained=false" \
+      --profile-only --profile-size "${prof_h}" "${prof_w}" --profile-warmup 50 --profile-iters 200
   fi
 done
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import random
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -22,6 +23,7 @@ from data.mask_to_box import (
 )
 from data.parsers import BaseFileSource, open_file_source, verify_split_integrity
 
+os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
 try:
     import albumentations as A
 
@@ -91,6 +93,11 @@ class JointMultiTaskTransform:
                 ),
             )
 
+    def set_seed(self, seed: int) -> None:
+        """Seed internal Albumentations Compose RNG (when supported) for fork worker isolation."""
+        if self._albu is not None and hasattr(self._albu, "set_random_seed"):
+            self._albu.set_random_seed(int(seed))
+
     def __call__(
         self,
         image: np.ndarray,
@@ -112,14 +119,16 @@ class JointMultiTaskTransform:
             res = self._albu(**kwargs)
             out_img = res["image"]
             out_mask = res.get("mask", None)
+            raw_boxes = res["bboxes"]
+            raw_labels = res["det_labels"]
             out_boxes = (
-                np.asarray(res["bboxes"], dtype=np.float32).reshape(-1, 4)
-                if res["bboxes"]
+                np.asarray(raw_boxes, dtype=np.float32).reshape(-1, 4)
+                if len(raw_boxes) > 0
                 else np.zeros((0, 4), dtype=np.float32)
             )
             out_labels = (
-                np.asarray(res["det_labels"], dtype=np.int64)
-                if res["det_labels"]
+                np.asarray(raw_labels, dtype=np.int64).reshape(-1)
+                if len(raw_labels) > 0
                 else np.zeros((0,), dtype=np.int64)
             )
             out_boxes, out_labels = _clip_and_filter_boxes(

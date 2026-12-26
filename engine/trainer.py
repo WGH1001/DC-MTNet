@@ -241,7 +241,7 @@ class Trainer:
 
     def resume(self, checkpoint_path: Union[str, Path]) -> int:
         """Restore complete training state (model, optimizer, scheduler, scaler, weighter, RNG)."""
-        ckpt = torch.load(Path(checkpoint_path), map_location=self.device, weights_only=False)
+        ckpt = torch.load(Path(checkpoint_path), map_location="cpu", weights_only=False)
         self.model.load_state_dict(ckpt["model_state_dict"])
         self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         self.scheduler.load_state_dict(ckpt["scheduler_state_dict"])
