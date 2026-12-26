@@ -508,6 +508,71 @@ class TestPhase41HotfixRegressions(unittest.TestCase):
         scaler.scale(weighted["cls"] + weighted["seg"]).backward()
         self.assertTrue(all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None))
 
+    def test_verify_cloud_data_supports_inner_prefix_wrapper_dir(self) -> None:
+        from scripts.verify_cloud_data import verify_split_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            split_json = root / "neu_seg_mock.json"
+            payload = {
+                "meta": {
+                    "dataset_name": "neu_seg",
+                    "inner_prefix": "NEU_Seg-main/",
+                    "has_mask": True,
+                },
+                "splits": {
+                    "train": [
+                        {
+                            "sample_id": "train_001",
+                            "image_rel_path": "images/training/001.jpg",
+                            "mask_rel_path": "annotations/training/001.png",
+                        }
+                    ],
+                    "val": [
+                        {
+                            "sample_id": "val_002",
+                            "image_rel_path": "images/training/002.jpg",
+                            "mask_rel_path": "annotations/training/002.png",
+                        }
+                    ],
+                    "test": [
+                        {
+                            "sample_id": "test_003",
+                            "image_rel_path": "images/test/003.jpg",
+                            "mask_rel_path": "annotations/test/003.png",
+                        }
+                    ],
+                },
+            }
+            split_json.write_text(json.dumps(payload), encoding="utf-8")
+
+            # Case 1: Unzipped with outer wrapper folder matching meta['inner_prefix']
+            ds_wrapped = root / "NEU-Seg"
+            for sp_recs in payload["splits"].values():
+                for rec in sp_recs:
+                    for rel in (rec["image_rel_path"], rec["mask_rel_path"]):
+                        fp = ds_wrapped / "NEU_Seg-main" / Path(rel)
+                        fp.parent.mkdir(parents=True, exist_ok=True)
+                        fp.write_bytes(b"mock")
+            ok_wrap, msg_wrap = verify_split_dir(split_json, ds_wrapped, ds_key="neu_seg")
+            self.assertTrue(ok_wrap, f"Expected inner_prefix wrapper dir to pass: {msg_wrap}")
+
+            # Case 2: Missing one mask inside inner_prefix must fail cleanly
+            (ds_wrapped / "NEU_Seg-main" / "annotations" / "test" / "003.png").unlink()
+            ok_miss, msg_miss = verify_split_dir(split_json, ds_wrapped, ds_key="neu_seg")
+            self.assertFalse(ok_miss, f"Expected missing mask to fail: {msg_miss}")
+
+            # Case 3: Direct layout without outer wrapper folder also passes
+            ds_direct = root / "NEU-Seg-direct"
+            for sp_recs in payload["splits"].values():
+                for rec in sp_recs:
+                    for rel in (rec["image_rel_path"], rec["mask_rel_path"]):
+                        fp = ds_direct / Path(rel)
+                        fp.parent.mkdir(parents=True, exist_ok=True)
+                        fp.write_bytes(b"mock")
+            ok_dir, msg_dir = verify_split_dir(split_json, ds_direct, ds_key="neu_seg")
+            self.assertTrue(ok_dir, f"Expected direct unpacked dir to pass: {msg_dir}")
+
 
 if __name__ == "__main__":
     unittest.main()

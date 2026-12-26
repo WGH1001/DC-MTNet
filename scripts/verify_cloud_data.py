@@ -25,21 +25,17 @@ DATASET_MAP: Dict[str, Tuple[str, str]] = {
 }
 
 
-def _resolve_file(root: Path, rel_path: str) -> bool:
-    """Match IndustrialMultiTaskDataset directory resolution (handles optional outer wrapper folder)."""
-    direct = root / rel_path
-    if direct.is_file():
+def _resolve_file(root: Path, rel_path: str, inner_prefix: str = "") -> bool:
+    """Match IndustrialMultiTaskDataset._resolve_unpacked_root() file resolution exactly."""
+    if (root / Path(rel_path)).is_file():
         return True
-    parts = Path(rel_path).parts
-    if len(parts) > 1 and (root / Path(*parts[1:])).is_file():
+    if inner_prefix and (root / Path(inner_prefix) / Path(rel_path)).is_file():
         return True
     return False
 
 
-def verify_dataset(ds_key: str, data_root: Path) -> Tuple[bool, str]:
-    folder_name, split_rel = DATASET_MAP[ds_key]
-    ds_dir = data_root / folder_name
-    split_path = REPO_ROOT / split_rel
+def verify_split_dir(split_path: Path, ds_dir: Path, ds_key: str = "dataset") -> Tuple[bool, str]:
+    """Verify split JSON integrity and 100% file reachability (with or without meta['inner_prefix'])."""
     if not split_path.is_file():
         return False, f"[{ds_key}] Split JSON missing: {split_path}"
     if not ds_dir.is_dir():
@@ -49,17 +45,18 @@ def verify_dataset(ds_key: str, data_root: Path) -> Tuple[bool, str]:
         payload = json.load(f)
     verify_split_integrity(payload)
 
+    inner_prefix = str(payload.get("meta", {}).get("inner_prefix", "") or "")
     missing: List[str] = []
     total_checked = 0
     for sp_name, records in payload["splits"].items():
         for rec in records:
             total_checked += 1
             img_rel = rec["image_rel_path"]
-            if not _resolve_file(ds_dir, img_rel):
+            if not _resolve_file(ds_dir, img_rel, inner_prefix=inner_prefix):
                 missing.append(f"{sp_name}:img:{img_rel}")
             mask_rel = rec.get("mask_rel_path")
             if mask_rel:
-                if not _resolve_file(ds_dir, mask_rel):
+                if not _resolve_file(ds_dir, mask_rel, inner_prefix=inner_prefix):
                     missing.append(f"{sp_name}:mask:{mask_rel}")
             if len(missing) >= 10:
                 break
@@ -67,9 +64,16 @@ def verify_dataset(ds_key: str, data_root: Path) -> Tuple[bool, str]:
             break
 
     if missing:
-        return False, f"[{ds_key}] MISSING files under {ds_dir} (first {len(missing)}): {missing}"
+        return False, f"[{ds_key}] MISSING files under {ds_dir} (inner_prefix='{inner_prefix}', first {len(missing)}): {missing}"
     counts = {k: len(v) for k, v in payload["splits"].items()}
-    return True, f"[{ds_key}] OK ({total_checked} samples verified, splits={counts}) -> {ds_dir}"
+    return True, f"[{ds_key}] OK ({total_checked} samples verified, splits={counts}, inner_prefix='{inner_prefix}') -> {ds_dir}"
+
+
+def verify_dataset(ds_key: str, data_root: Path) -> Tuple[bool, str]:
+    folder_name, split_rel = DATASET_MAP[ds_key]
+    ds_dir = data_root / folder_name
+    split_path = REPO_ROOT / split_rel
+    return verify_split_dir(split_path=split_path, ds_dir=ds_dir, ds_key=ds_key)
 
 
 def main() -> None:
