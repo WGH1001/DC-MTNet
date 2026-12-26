@@ -1,0 +1,13 @@
+# E1 Cross-Backbone Generalization: DC-MTNet on Swin-Tiny
+_base_:
+  - "../train_defaults.yaml"
+  - "../datasets/neu_seg.yaml"
+  - "../models/dc_mtnet_swin.yaml"
+
+experiment:
+  name: "e1_backbone_swin_tiny"
+
+model:
+  heads:
+    det:
+      use_mask_guided_assign: false

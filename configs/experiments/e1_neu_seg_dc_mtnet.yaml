@@ -1,0 +1,13 @@
+# E1 Main Proposed: DC-MTNet (ConvNeXt-Tiny + FODA + LCGR + UDW) on NEU-Seg
+_base_:
+  - "../train_defaults.yaml"
+  - "../datasets/neu_seg.yaml"
+  - "../models/dc_mtnet_convnext.yaml"
+
+experiment:
+  name: "e1_neu_seg_dc_mtnet"
+
+model:
+  heads:
+    det:
+      use_mask_guided_assign: false

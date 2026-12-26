@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Multi-seed result aggregator: Mean +- Std, Delta_m vs same-backbone STL, paired t-test/Wilcoxon, CSV/MD/LaTeX."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+from pathlib import Path
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from metrics.mtl_summary import (
+    compute_delta_m,
+    extract_primary_task_scores,
+    paired_significance_test,
+    summarize_multiseed,
+)
+
+REPORT_FIELDS: List[Tuple[str, str]] = [
+    ("cls.acc", "Cls Acc"),
+    ("cls.macro_f1", "Cls Macro-F1"),
+    ("cls.roc_auc", "Cls AUC"),
+    ("cls.ap", "Cls AP"),
+    ("seg.fg_iou", "Seg fg-IoU"),
+    ("seg.mIoU", "Seg mIoU"),
+    ("seg.macro_dice", "Seg Dice"),
+    ("det.mAP50", "Det mAP@50"),
+    ("det.mAP50_95", "Det mAP@50:95"),
+    ("composite_score", "Composite"),
+]
+
+
+def _extract_run_metrics(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract canonical test metrics (falling back to last_val_metrics if test_metrics absent)."""
+    m = payload.get("test_metrics") or payload.get("last_val_metrics") or {}
+    out: Dict[str, Any] = {}
+    for sec in ("cls", "seg", "det"):
+        if sec in m and isinstance(m[sec], dict):
+            out[sec] = {
+                k: float(v)
+                for k, v in m[sec].items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+            }
+    if "composite_score" in m:
+        out["composite_score"] = float(m["composite_score"])
+    elif "best_composite_score" in payload:
+        out["composite_score"] = float(payload["best_composite_score"])
+    else:
+        out["composite_score"] = 0.0
+    return out
+
+
+def _escape_latex(text: str) -> str:
+    return text.replace("_", r"\_").replace("%", r"\%")
+
+
+def aggregate_outputs(
+    outputs_dir: Path,
+    save_dir: Path,
+    seeds_filter: Optional[Sequence[int]] = (42, 3407, 2026),
+    reference_method: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Scan test_summary.json files under outputs_dir and export JSON, CSV, Markdown, and LaTeX tables."""
+    out_root = Path(outputs_dir).resolve()
+    save_root = Path(save_dir).resolve()
+    save_root.mkdir(parents=True, exist_ok=True)
+
+    seed_set = set(int(s) for s in seeds_filter) if seeds_filter is not None else None
+    summary_files = sorted(out_root.rglob("test_summary.json"))
+
+    # Group by (dataset, backbone, experiment_name, tasks_key)
+    groups: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
+    for sf in summary_files:
+        try:
+            with sf.open("r", encoding="utf-8") as f:
+                payload = json.load(f)
+        except Exception:
+            continue
+
+        seed = int(payload.get("seed", 42))
+        if seed_set is not None and seed not in seed_set:
+            continue
+
+        dataset = str(payload.get("dataset", "unknown"))
+        backbone = str(payload.get("backbone", "unknown"))
+        exp_name = str(payload.get("experiment_name", sf.parent.parent.name))
+        tasks = [str(t) for t in payload.get("tasks", [])]
+        tasks_key = "+".join(tasks)
+
+        rec = {
+            "path": str(sf),
+            "seed": seed,
+            "dataset": dataset,
+            "backbone": backbone,
+            "experiment_name": exp_name,
+            "model_name": str(payload.get("model_name", "dc_mtnet")),
+            "adapter_type": str(payload.get("adapter_type", "foda")),
+            "weighting_method": str(payload.get("weighting_method", "udw")),
+            "rectifier_method": str(payload.get("rectifier_method", "lcgr")),
+            "tasks": tasks,
+            "tasks_key": tasks_key,
+            "det_eval_backend": payload.get("det_eval_backend"),
+            "metrics": _extract_run_metrics(payload),
+        }
+        key = (dataset, backbone, exp_name, tasks_key)
+        groups.setdefault(key, []).append(rec)
+
+    # First pass: summarize each group and collect same-backbone STL references
+    group_entries: List[Dict[str, Any]] = []
+    # (dataset, backbone) -> {task: mean_primary_score}
+    stl_refs: Dict[Tuple[str, str], Dict[str, float]] = {}
+
+    for (dataset, backbone, exp_name, tasks_key), runs in sorted(groups.items()):
+        runs.sort(key=lambda r: r["seed"])
+        agg = summarize_multiseed([r["metrics"] for r in runs])
+        tasks = runs[0]["tasks"]
+        backends = sorted({str(r["det_eval_backend"]) for r in runs if r["det_eval_backend"] is not None})
+
+        entry = {
+            "dataset": dataset,
+            "backbone": backbone,
+            "experiment_name": exp_name,
+            "model_name": runs[0]["model_name"],
+            "adapter_type": runs[0]["adapter_type"],
+            "weighting_method": runs[0]["weighting_method"],
+            "rectifier_method": runs[0]["rectifier_method"],
+            "tasks": tasks,
+            "tasks_key": tasks_key,
+            "seeds": [r["seed"] for r in runs],
+            "num_seeds": len(runs),
+            "det_eval_backends": backends,
+            "aggregated": agg,
+            "per_seed_composite": {r["seed"]: float(r["metrics"]["composite_score"]) for r in runs},
+            "delta_m_pct": None,
+            "significance_vs_ref": None,
+        }
+        group_entries.append(entry)
+
+        # Register same-backbone STL primary metric reference for Delta_m
+        if len(tasks) == 1:
+            t = tasks[0]
+            t_scores = [extract_primary_task_scores(r["metrics"], [t])[t] for r in runs]
+            mean_t = float(sum(t_scores) / max(len(t_scores), 1))
+            stl_refs.setdefault((dataset, backbone), {})
+            # Prefer highest/canonical STL reference if multiple exist
+            prev = stl_refs[(dataset, backbone)].get(t, -1.0)
+            if mean_t > prev:
+                stl_refs[(dataset, backbone)][t] = mean_t
+
+    # Second pass: compute Delta_m relative to same-backbone STL & paired significance tests
+    by_ds_bb: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for e in group_entries:
+        by_ds_bb.setdefault((e["dataset"], e["backbone"]), []).append(e)
+
+    for (dataset, backbone), entries in by_ds_bb.items():
+        ref_stl = stl_refs.get((dataset, backbone), {})
+        for e in entries:
+            tasks = e["tasks"]
+            if len(tasks) >= 2 and all(t in ref_stl and abs(ref_stl[t]) > 1e-12 for t in tasks):
+                mtl_means: Dict[str, float] = {}
+                for t in tasks:
+                    if t == "cls":
+                        mtl_means[t] = e["aggregated"].get("cls.macro_f1", {}).get("mean", 0.0)
+                    elif t == "seg":
+                        mtl_means[t] = e["aggregated"].get(
+                            "seg.fg_iou", e["aggregated"].get("seg.mIoU", {})
+                        ).get("mean", 0.0)
+                    elif t == "det":
+                        mtl_means[t] = e["aggregated"].get("det.mAP50", {}).get("mean", 0.0)
+                e["delta_m_pct"] = compute_delta_m(mtl_means, ref_stl, tasks)
+
+        # Identify reference method for paired t-test & Wilcoxon within (dataset, backbone)
+        ref_entry: Optional[Dict[str, Any]] = None
+        if reference_method:
+            for e in entries:
+                if e["experiment_name"] == reference_method or reference_method in e["experiment_name"]:
+                    ref_entry = e
+                    break
+        if ref_entry is None:
+            # Default: prefer main E1 DC-MTNet (foda + lcgr) with most seeds (>=2) before composite tie-break
+            cands = [
+                e
+                for e in entries
+                if len(e["tasks"]) >= 2
+                and e["model_name"] == "dc_mtnet"
+                and e["adapter_type"] == "foda"
+                and e["rectifier_method"] == "lcgr"
+            ]
+            if cands:
+                ref_entry = max(
+                    cands,
+                    key=lambda x: (
+                        1 if x["num_seeds"] >= 2 else 0,
+                        1 if x["experiment_name"].startswith("e1_") and "dc_mtnet" in x["experiment_name"] else 0,
+                        x["num_seeds"],
+                        x["aggregated"].get("composite_score", {}).get("mean", -1.0),
+                    ),
+                )
+
+        if ref_entry is not None:
+            ref_seeds = ref_entry["per_seed_composite"]
+            for e in entries:
+                if e is ref_entry:
+                    e["significance_vs_ref"] = {"is_reference": True}
+                    continue
+                common_seeds = sorted(set(ref_seeds.keys()) & set(e["per_seed_composite"].keys()))
+                if len(common_seeds) >= 2:
+                    vals_ref = [ref_seeds[s] for s in common_seeds]
+                    vals_other = [e["per_seed_composite"][s] for s in common_seeds]
+                    sig = paired_significance_test(vals_ref, vals_other)
+                    sig["reference_experiment"] = ref_entry["experiment_name"]
+                    sig["matched_seeds"] = common_seeds
+                    e["significance_vs_ref"] = sig
+
+    # 1. Save full structured JSON
+    json_path = save_root / "aggregated_summary.json"
+    with json_path.open("w", encoding="utf-8") as f:
+        json.dump(
+            {"groups": group_entries, "stl_references": {f"{k[0]}|{k[1]}": v for k, v in stl_refs.items()}},
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    # 2. Save flat CSV
+    csv_path = save_root / "aggregated_summary.csv"
+    csv_headers = [
+        "dataset",
+        "backbone",
+        "experiment_name",
+        "tasks",
+        "num_seeds",
+        "det_eval_backends",
+        *[label for _, label in REPORT_FIELDS],
+        "Delta_m (%)",
+        "p_ttest_vs_ref",
+        "p_wilcoxon_vs_ref",
+        "sig",
+    ]
+    with csv_path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(csv_headers)
+        for e in group_entries:
+            agg = e["aggregated"]
+            sig = e.get("significance_vs_ref") or {}
+            row = [
+                e["dataset"],
+                e["backbone"],
+                e["experiment_name"],
+                e["tasks_key"],
+                e["num_seeds"],
+                ";".join(e["det_eval_backends"]),
+            ]
+            for key, _ in REPORT_FIELDS:
+                row.append(agg[key]["formatted"] if key in agg else "-")
+            row.append(f"{e['delta_m_pct']:+.2f}" if e["delta_m_pct"] is not None else "-")
+            row.append(f"{sig['p_ttest']:.4f}" if "p_ttest" in sig else "-")
+            p_w = sig.get("p_wilcoxon")
+            row.append(f"{p_w:.4f}" if isinstance(p_w, float) and math.isfinite(p_w) else "-")
+            row.append(sig.get("sig_ttest", "REF" if sig.get("is_reference") else ""))
+            writer.writerow(row)
+
+    # 3. Save Markdown table
+    md_path = save_root / "paper_table.md"
+    md_cols = [
+        "Dataset",
+        "Backbone",
+        "Experiment",
+        "Tasks",
+        "Seeds",
+        "Cls Macro-F1",
+        "Seg fg-IoU",
+        "Seg mIoU",
+        "Det mAP@50",
+        "Composite",
+        "Delta_m (%)",
+        "Sig",
+    ]
+    md_lines = [
+        "# DC-MTNet Multi-Seed Experimental Summary",
+        "",
+        "| " + " | ".join(md_cols) + " |",
+        "| " + " | ".join(["---"] * len(md_cols)) + " |",
+    ]
+    for e in group_entries:
+        agg = e["aggregated"]
+        sig = e.get("significance_vs_ref") or {}
+        sig_str = "REF" if sig.get("is_reference") else sig.get("sig_ttest", "")
+        dm_str = f"{e['delta_m_pct']:+.2f}%" if e["delta_m_pct"] is not None else "-"
+        vals = [
+            e["dataset"],
+            e["backbone"],
+            e["experiment_name"],
+            e["tasks_key"],
+            str(e["num_seeds"]),
+            agg["cls.macro_f1"]["formatted"] if "cls.macro_f1" in agg else "-",
+            agg["seg.fg_iou"]["formatted"] if "seg.fg_iou" in agg else "-",
+            agg["seg.mIoU"]["formatted"] if "seg.mIoU" in agg else "-",
+            agg["det.mAP50"]["formatted"] if "det.mAP50" in agg else "-",
+            agg["composite_score"]["formatted"] if "composite_score" in agg else "-",
+            dm_str,
+            sig_str,
+        ]
+        md_lines.append("| " + " | ".join(vals) + " |")
+    md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    # 4. Save booktabs LaTeX table
+    tex_path = save_root / "paper_table.tex"
+    tex_lines = [
+        r"\begin{table*}[t]",
+        r"\centering",
+        r"\caption{Multi-seed quantitative comparison (Mean $\pm$ Std, $\Delta_m$ relative to same-backbone STL).}",
+        r"\begin{tabular}{llllcccccc}",
+        r"\toprule",
+        r"Dataset & Backbone & Method & Tasks & Cls F1 & Seg fg-IoU & Seg mIoU & Det mAP@50 & Comp. & $\Delta_m$ (\%) \\",
+        r"\midrule",
+    ]
+    for e in group_entries:
+        agg = e["aggregated"]
+        sig = e.get("significance_vs_ref") or {}
+        star = ""
+        if sig.get("sig_ttest"):
+            star = f"$^{{{sig['sig_ttest']}}}$"
+
+        def _fmt(k: str) -> str:
+            if k not in agg:
+                return "--"
+            return f"{agg[k]['mean'] * 100.0:.2f} $\\pm$ {agg[k]['std'] * 100.0:.2f}"
+
+        dm_tex = f"{e['delta_m_pct']:+.2f}" if e["delta_m_pct"] is not None else "--"
+        tex_lines.append(
+            " & ".join(
+                [
+                    _escape_latex(e["dataset"]),
+                    _escape_latex(e["backbone"]),
+                    _escape_latex(e["experiment_name"]) + star,
+                    _escape_latex(e["tasks_key"]),
+                    _fmt("cls.macro_f1"),
+                    _fmt("seg.fg_iou"),
+                    _fmt("seg.mIoU"),
+                    _fmt("det.mAP50"),
+                    _fmt("composite_score"),
+                    dm_tex,
+                ]
+            )
+            + r" \\"
+        )
+    tex_lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table*}"])
+    tex_path.write_text("\n".join(tex_lines) + "\n", encoding="utf-8")
+
+    print(
+        f"[aggregate] Aggregated {len(group_entries)} experiment groups from {len(summary_files)} runs -> {save_root}"
+    )
+    return {
+        "num_groups": len(group_entries),
+        "json_path": str(json_path),
+        "csv_path": str(csv_path),
+        "md_path": str(md_path),
+        "tex_path": str(tex_path),
+        "groups": group_entries,
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Aggregate multi-seed DC-MTNet results into CSV/MD/LaTeX.")
+    parser.add_argument("--outputs-dir", type=str, default="outputs", help="Root outputs directory to scan.")
+    parser.add_argument("--save-dir", type=str, default="outputs/summary", help="Output directory for summary tables.")
+    parser.add_argument(
+        "--seeds",
+        nargs="+",
+        type=int,
+        default=[42, 3407, 2026],
+        help="Seeds to include (default: 42 3407 2026).",
+    )
+    parser.add_argument("--all-seeds", action="store_true", help="Include all seeds found regardless of --seeds.")
+    parser.add_argument(
+        "--reference-method",
+        type=str,
+        default=None,
+        help="Optional experiment name to use as reference for paired significance tests.",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    seeds_filter = None if args.all_seeds else args.seeds
+    aggregate_outputs(
+        outputs_dir=Path(args.outputs_dir),
+        save_dir=Path(args.save_dir),
+        seeds_filter=seeds_filter,
+        reference_method=args.reference_method,
+    )
+
+
+if __name__ == "__main__":
+    main()

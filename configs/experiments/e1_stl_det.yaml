@@ -1,0 +1,26 @@
+# E1 Same-Backbone Single-Task Baseline: Anchor-Free Detection (STL-Det, Delta_m reference)
+_base_:
+  - "../train_defaults.yaml"
+  - "../datasets/neu_seg.yaml"
+  - "../models/dc_mtnet_convnext.yaml"
+
+experiment:
+  name: "e1_stl_det"
+
+model:
+  name: "hard_sharing"
+  tasks: ["det"]
+  adapter:
+    type: "none"
+    use_gcti: false
+    orth_weight: 0.0
+  heads:
+    det:
+      use_mask_guided_assign: false
+
+optim:
+  weighting:
+    method: "equal"
+  grad_rectifier:
+    method: "none"
+    log_grad_conflicts: false

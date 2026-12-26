@@ -1,0 +1,10 @@
+# E2 Component Ablation: DC-MTNet w/o W_up Channel Subspace Orthogonality Loss
+_base_:
+  - "./e1_neu_seg_dc_mtnet.yaml"
+
+experiment:
+  name: "e2_ablation_no_orth"
+
+model:
+  adapter:
+    orth_weight: 0.0

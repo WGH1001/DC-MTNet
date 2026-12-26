@@ -1,0 +1,9 @@
+# E5 Label-Scarcity Few-Shot Experiment: 50% Labeled NEU-Seg Training Split
+_base_:
+  - "./e1_neu_seg_dc_mtnet.yaml"
+
+experiment:
+  name: "e5_fewshot50_neu_seg"
+
+data:
+  split_file: "data/splits/neu_seg_seed42_fewshot50.json"

@@ -10,9 +10,11 @@ import numpy as np
 from scipy import stats
 
 # Canonical primary validation metric per task used for best.pth selection & Delta_m
+# Seg defaults to foreground fg_iou (excluding background) to prevent ~99% background
+# pixels on KolektorSDD2 / Severstal from masking foreground defect degradation.
 PRIMARY_TASK_METRICS: Dict[str, Tuple[str, str]] = {
     "cls": ("cls", "macro_f1"),
-    "seg": ("seg", "mIoU"),
+    "seg": ("seg", "fg_iou"),
     "det": ("det", "mAP50"),
 }
 
@@ -26,7 +28,11 @@ def extract_primary_task_scores(
     for t in tasks:
         t_key = t.strip().lower()
         section, field = PRIMARY_TASK_METRICS[t_key]
-        val = metrics.get(section, {}).get(field, 0.0)
+        sec_dict = metrics.get(section, {})
+        if t_key == "seg" and field not in sec_dict:
+            val = sec_dict.get("fg_mIoU", sec_dict.get("mIoU", 0.0))
+        else:
+            val = sec_dict.get(field, 0.0)
         scores[t_key] = float(val) if math.isfinite(float(val)) else 0.0
     return scores
 
@@ -39,7 +45,7 @@ def compute_composite_score(
 
     Defined as the unweighted arithmetic mean of canonical primary metrics over active tasks:
       - cls: macro_f1
-      - seg: mIoU
+      - seg: fg_iou (foreground-only IoU, avoiding ~99% background inflation)
       - det: mAP50
     For single-task runs (STL), reduces exactly to that task's primary metric.
     """

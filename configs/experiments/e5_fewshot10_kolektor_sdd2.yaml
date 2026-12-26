@@ -1,0 +1,9 @@
+# E5 Label-Scarcity Few-Shot Experiment: 10% Labeled KolektorSDD2 Training Split
+_base_:
+  - "./e1_kolektor_sdd2_dc_mtnet.yaml"
+
+experiment:
+  name: "e5_fewshot10_kolektor_sdd2"
+
+data:
+  split_file: "data/splits/kolektor_sdd2_seed42_fewshot10.json"

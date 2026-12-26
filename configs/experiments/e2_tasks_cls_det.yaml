@@ -1,0 +1,9 @@
+# E2 Task-Combination Ablation: Dual-Task [cls, det]
+_base_:
+  - "./e1_neu_seg_dc_mtnet.yaml"
+
+experiment:
+  name: "e2_tasks_cls_det"
+
+model:
+  tasks: ["cls", "det"]

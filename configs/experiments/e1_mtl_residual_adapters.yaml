@@ -1,0 +1,26 @@
+# E1 MTL Architecture Baseline: Residual Adapters (Rebuffi et al., NeurIPS 2017)
+_base_:
+  - "../train_defaults.yaml"
+  - "../datasets/neu_seg.yaml"
+  - "../models/dc_mtnet_convnext.yaml"
+
+experiment:
+  name: "e1_mtl_residual_adapters"
+
+model:
+  name: "residual_adapters"
+  adapter:
+    type: "residual"
+    rank: 32
+    use_gcti: false
+    orth_weight: 0.0
+  heads:
+    det:
+      use_mask_guided_assign: false
+
+optim:
+  weighting:
+    method: "equal"
+  grad_rectifier:
+    method: "none"
+    log_grad_conflicts: false

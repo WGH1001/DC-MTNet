@@ -9,14 +9,13 @@
 ## 核心创新概览（与硕士文献综述定稿完全对齐）
 
 1. **架构层创新 — FODA 频域-方向感知轻量任务解耦适配器（Frequency-Orientation Decoupled Adapter）**
-   - 共享现代多尺度主干（可插拔支持 `ConvNeXt-Tiny`、`Swin-Tiny`、`ResNet34`、`MobileNetV3-Large`），在 Stage 1–4 挂载低秩瓶颈任务专属适配器（3 任务总新增参数严格控制在主干的 **5% 以内**）。
+   - 共享现代多尺度主干（可插拔支持 `ConvNeXt-Tiny`、`Swin-Tiny`、`ResNet34`、`MobileNetV3-Large`），在 Stage 1–4 挂载低秩瓶颈任务专属适配器（3 任务总新增参数严格控制在主干的 **5% 以内**：`ConvNeXt-Tiny 1.50%`、`Swin-Tiny 1.51%`、`ResNet34 1.52%`、`MobileNetV3-Large@r16 4.79%`）。
    - **非对称双域物理特化**：分类支路强化低频全局语义聚合与通道重标定；分割/检测支路融合**无参可微 2D Haar 小波高频提取（DWT/IDWT）**与**水平/垂直大核条带深度卷积（Strip Depthwise Conv）**，定向捕捉细长划痕与低对比度微裂纹。
-   - 引入**跨任务通道子空间权重正交正则化**（$\mathcal{L}_{\text{orth}}=\| \tilde{W}_{\text{up},i}^\top \tilde{W}_{\text{up},j}\|_F^2$，仅作用于适配器不干扰共享骨干）与**低秩轻量门控跨任务交互模块**（GCTI），实现“通道子空间正交、空间聚焦一致、互补按需放行”。
+   - 引入**跨任务通道子空间权重正交正则化**（$\mathcal{L}_{\text{orth}}=\|\tilde{W}_{\text{up},i}^\top \tilde{W}_{\text{up},j}\|_F^2 / r_s^2$，仅作用于适配器升维基矩阵、对共享骨干零梯度污染）与**低秩轻量门控跨任务交互模块**（GCTI）。
 
-2. **优化层创新 — 分层冲突感知梯度矫正与不确定性-难易度动态加权**
-   - 按骨干 Stage 1–4 独立度量共享参数上的任务梯度余弦相似度，完整记录各层冲突率与余弦曲线。
-   - 仅在显著冲突阶段（$\cos\theta_{ij}^{(s)} < \tau$）触发梯度投影，并施加**幅值保持缩放（Magnitude-Preserving Scaling）**防止梯度萎缩。
-   - 融合**同方差不确定性加权**与**相对收敛速率/难易度动态调制**，配合任务内部不平衡感知损失（`Focal + Dice`、`Focal + CIoU + Center-ness`），有效缓解异构任务间的梯度冲突与负迁移。
+2. **优化层创新 — 分层冲突感知梯度矫正（LCGR）与解耦不确定性-难易度动态加权（UDW）**
+   - 按骨干 Stage 1–4 独立度量共享参数上的任务梯度余弦相似度，完整记录各层冲突率与余弦曲线；仅在显著冲突阶段触发法平面投影并施加**幅值保持缩放（Magnitude-Preserving Scaling）**，原生支持 `grad_accum_steps` 与近零/非有限梯度安全防护。
+   - 修正后的 UDW 目标函数将 detached $\beta_t(e)$ 置于外层 $\mathcal{L}_{\text{UDW}} = \sum_t \beta_t(e)\left(\frac{1}{2}e^{-s_t^{\text{clip}}}\mathcal{L}_t + \frac{1}{2}s_t^{\text{clip}}\right)$，确保 $s_t$ 专注任务量纲归一化而不抵消收敛速率调制，配合全无缺陷 Batch 零 `NaN` 安全的 `Focal + SoftDice` 与 `Focal + CIoU + Center-ness` 损失。
 
 ---
 
@@ -24,62 +23,143 @@
 
 ```text
 DC-MTNet/
-├── DESIGN.md                  # 详尽架构设计、张量维度、形态学派框规则与 7 大实验矩阵
-├── README.md                  # 项目概览与快速启动说明
+├── DESIGN.md                  # 详尽架构设计、张量维度、形态学派框规则与 E1-E7 实验矩阵
+├── README.md                  # 项目概览、本地测试与 Featurize 上云实操手册
 ├── requirements.txt           # 跨平台依赖清单
+├── train.py                   # 统一训练 CLI（支持 --override / --dataset-config / --resume / --init-from / --dry-run）
+├── eval.py                    # 统一评测 CLI（标准测试 / E4 --industrial-c / E6 --profile fvcore）
+├── diagnose.py                # E3/E7 机理诊断 CLI（梯度冲突曲线 / 4阶段 CKA / 6联图 / Top-20 Failure Cases）
+├── aggregate_results.py       # 多种子汇总 CLI（Mean±Std / 同骨干 STL Delta_m / 配对 t-test & Wilcoxon / CSV+MD+LaTeX）
 ├── configs/
+│   ├── train_defaults.yaml    # 共享训练/优化/AMP 默认配置
 │   ├── datasets/              # 5 个工业数据集配置（NEU-Seg / MT / KolektorSDD2 / Severstal / PKU-Market-PCB）
-│   ├── models/                # 骨干、FODA、基线架构配置
-│   └── experiments/           # 7 大实验矩阵的完整 YAML 配置
+│   ├── models/                # 4 大骨干模型配置（ConvNeXt / Swin / ResNet34 / MobileNetV3）
+│   └── experiments/           # 完整 E1–E7 实验矩阵 YAML（全部基于 _base_ 继承，零悬空配置）
 ├── data/
-│   ├── splits/                # 排序后固定种子分层抽样 JSON（跨机器 100% 一致，零泄露）
+│   ├── splits/                # 排序后固定种子分层抽样 JSON（含 10/25/50% 少样本子集，跨机器 100% 一致）
 │   ├── datasets.py            # 统一多任务 Dataset（Mask → 图像标签 + 连通域检测框）
 │   ├── mask_to_box.py         # 连通域形态学过滤与紧致外接框派生
 │   └── corruptions.py         # Industrial-C 5类×5级工业退化纯推理评测管线
 ├── models/
 │   ├── backbones/             # ConvNeXt-Tiny / Swin-Tiny / ResNet34 / MobileNetV3-Large 统一接口
 │   ├── adapters/              # FODA (2D Haar DWT + Strip DWConv) / L_orth / GCTI
-│   ├── heads/                 # ClsHead / SegFPNHead / FCOSLiteHead
-│   ├── baselines/             # Hard-Sharing / Cross-Stitch / MTAN / Polyhistor-style / 注意力替换
+│   ├── heads/                 # ClsHead / SegFPNHead / FCOSLiteHead（含 E1 公平性开关）
+│   ├── baselines/             # Hard-Sharing / Cross-Stitch / MTAN / Residual Adapters / Polyhistor / SE/ECA/CBAM/CA/SimAM
 │   └── mtl_net.py             # YAML 驱动的顶层多任务封装网络
-├── losses/                    # Focal / SoftDice / CIoU / Center-ness / L_orth
-├── optim/                     # LayerwiseGradRectifier / UncertaintyDifficultyWeighter / PCGrad / CAGrad / GradNorm / DWA
-├── metrics/                   # 分类(Acc/Macro-F1/AUC)、分割(mIoU/Dice)、检测(mAP50/mAP50:95)、统计检验
-├── engine/                    # AMP Trainer（断点续训）、Evaluator、Diagnostics（梯度冲突/CKA/Grad-CAM/Failure Cases）
-├── utils/                     # 确定性随机种子、跨平台 pathlib 配置加载、效率测速（Params/FLOPs/FPS）
+├── losses/                    # ClassificationLoss / SegmentationLoss / FCOSDetectionLoss / MultiTaskLossBundle
+├── optim/                     # LCGR / PCGrad / CAGrad / UDW / Equal / UW / DWA / GradNorm
+├── metrics/                   # 分类 / 分割（fg_iou 防背景虚高）/ 检测（静默 pycocotools）/ Delta_m / 统计检验
+├── engine/                    # AMP Trainer（无损 --resume）/ Evaluator / DiagnosticsEngine
+├── utils/                     # 确定性种子 / pathlib 配置加载 / fvcore 效率测速
 ├── scripts/
-│   └── featurize/             # Featurize 云端一键环境配置、数据划分生成与批量实验启动脚本
-├── tests/                     # 本地 RTX 3050 Ti / CPU 1-batch 虚拟张量 Dry-Run 单元测试
-└── outputs/                   # 实验日志、权重、TensorBoard 与诊断图表（Git 忽略）
+│   ├── generate_splits.py     # 5 数据集确定性划分 JSON 生成脚本
+│   ├── verify_cloud_data.py   # 云端解压目录与 data/splits/*.json 100% 路径可达性校验
+│   └── featurize/             # setup_env.sh / prepare_data.sh / run_wave1_validate.sh / run_wave2_full.sh
+├── tests/                     # Phase 1–4 全量单元测试与本地 RTX 3050 Ti AMP Dry-Run
+└── outputs/                   # 实验日志、权重、TensorBoard 与汇总表（Git 忽略）
 ```
 
 ---
 
-## 开发与算力分工规范
+## 一、本地 Windows（RTX 3050 Ti）开发与验收命令
 
-- **本地 Windows（RTX 3050 Ti）**：仅用于代码开发、结构校验与 `pytest` 1-batch 虚拟张量（CPU/GPU）Dry-Run 单元测试，**不执行正式训练**。
-- **Featurize Linux 云端 GPU**：执行全部正式训练、多随机种子重复实验、Industrial-C 退化评测与机理诊断可视化。
-  - 云端数据集根目录：`/home/featurize/data`（通过 YAML `data.root` 或命令行 `--data-root` 注入）
-  - 云端工作目录：`/home/featurize/work/DC-MTNet`
+> **算力分工边界**：本地 Windows 仅执行代码开发、单元测试与 `--dry-run` 合成张量验通，**不执行正式训练**。
+
+```bash
+# 1. 运行全量单元测试（覆盖 Phase 1-4 全部模块、48 份 E1-E7 YAML 零悬空校验与 CLI 闭环）
+python -m unittest discover -s tests -v
+
+# 2. 单条 CLI 极速 Dry-Run 验通（合成数据 1 Epoch，无需真实数据集 I/O）
+python train.py --config configs/experiments/e1_neu_seg_dc_mtnet.yaml --dry-run --override model.backbone=mobilenet_v3_large model.adapter.rank=16
+```
+
+---
+
+## 二、Featurize Linux 云端 GPU 实操手册
+
+### 第 1 步：拉取仓库与配置云端环境
+
+```bash
+cd /home/featurize/work
+git clone <your-repo-url> DC-MTNet
+cd DC-MTNet
+
+# 自动安装依赖，并强制校验 CUDA、官方 pycocotools 后端与 fvcore FLOPs 可用性
+bash scripts/featurize/setup_env.sh
+```
+
+### 第 2 步：解压 5 个数据集并校验路径 100% 可达
+
+将 5 个原始压缩包（`NEU-Seg.zip`、`Magnetic-Tile.zip`、`KolektorSDD2.zip`、`severstal-steel-defect-detection.zip`、`PKU-Market-PCB.zip`）上传或挂载至 `/home/featurize/data`（或通过 `--zip-dir` 指定路径）：
+
+```bash
+# 幂等解压至 /home/featurize/data/<Dataset>/ 并核对 data/splits/*.json 中全部文件路径 100% 存在
+bash scripts/featurize/prepare_data.sh --zip-dir /home/featurize/data --data-root /home/featurize/data
+```
+
+### 第 3 步：低成本 Wave 1 快验波（NEU-Seg + KolektorSDD2，单种子 42）
+
+```bash
+# 跑通 STL(cls/seg/det) + Hard-Sharing + PCGrad + DC-MTNet + E3 机理诊断 + 汇总表（含 Delta_m）
+bash scripts/featurize/run_wave1_validate.sh
+```
+运行完成后查看 `outputs/summary_wave1/paper_table.md` 与 `outputs/wave1_diagnostics_neu_seg/` 下的梯度冲突曲线、CKA 矩阵和 6 联可视化图；确认 $\Delta_m > 0$ 与机理曲线符合预期后启动 Wave 2。
+
+### 第 4 步：全量冲刊 Wave 2（3 种子 E1–E7，自动续训与断点跳过）
+
+```bash
+# 内置 Skip-if-Done（自动复用 Wave 1 已完成产物）与 Auto-Resume（存在 last.pth 自动续训）
+# 如需纳入第 5 可选数据集 PKU-Market-PCB，附加 INCLUDE_PCB=1
+INCLUDE_PCB=1 bash scripts/featurize/run_wave2_full.sh
+```
+
+### 第 5 步：常用单命令速查（评测 / 迁移 / 诊断 / 汇总）
+
+```bash
+# 1. 指定种子与数据根目录单跑任意实验（支持 --dataset-config 一键切换数据集）
+python train.py \
+  --config configs/experiments/e1_opt_pcgrad.yaml \
+  --dataset-config configs/datasets/kolektor_sdd2.yaml \
+  --data-root /home/featurize/data/KolektorSDD2 \
+  --override experiment.name=e1_kolektor_sdd2_opt_pcgrad train.seed=3407
+
+# 2. 断点无损续训（恢复模型、优化器、调度器、GradScaler、UDW 历史与 LCGR 洗牌 RNG）
+python train.py --config outputs/<exp>/seed_42/config_resolved.yaml --resume outputs/<exp>/seed_42/last.pth
+
+# 3. E5 跨域迁移（Severstal -> NEU-Seg，自动跳过类别数不匹配的任务头层）
+python train.py \
+  --config configs/experiments/e5_cross_domain_severstal_to_neu_seg.yaml \
+  --init-from outputs/e1_severstal_dc_mtnet/seed_42/best.pth \
+  --data-root /home/featurize/data/NEU-Seg
+
+# 4. E4 Industrial-C 5x5 退化评测 + E6 fvcore 效率测速
+python eval.py \
+  --config outputs/e1_neu_seg_dc_mtnet/seed_42/config_resolved.yaml \
+  --checkpoint outputs/e1_neu_seg_dc_mtnet/seed_42/best.pth \
+  --data-root /home/featurize/data/NEU-Seg \
+  --industrial-c --profile
+
+# 5. E3/E7 机理诊断（Stage 1-4 冲突曲线 / CKA / 6联图 / Top-20 Failure Cases）
+python diagnose.py \
+  --config configs/experiments/e1_neu_seg_dc_mtnet.yaml \
+  --checkpoint outputs/e1_neu_seg_dc_mtnet/seed_42/best.pth \
+  --baseline-config configs/experiments/e1_mtl_hard_sharing.yaml \
+  --baseline-checkpoint outputs/e1_neu_seg_hard_sharing/seed_42/best.pth \
+  --grad-csv Hard-Sharing=outputs/e1_neu_seg_hard_sharing/seed_42/grad_conflicts.csv \
+             PCGrad=outputs/e1_neu_seg_opt_pcgrad/seed_42/grad_conflicts.csv \
+             DC-MTNet=outputs/e1_neu_seg_dc_mtnet/seed_42/grad_conflicts.csv \
+  --data-root /home/featurize/data/NEU-Seg
+
+# 6. 多随机种子自动汇总（导出 JSON / CSV / Markdown / booktabs LaTeX 论文表格）
+python aggregate_results.py --outputs-dir outputs --save-dir outputs/summary --seeds 42 3407 2026
+```
 
 ---
 
 ## 开发里程碑
 
 - [x] **Phase 0**：对齐文献综述定稿，完成项目骨架与 [`DESIGN.md`](./DESIGN.md) 设计规范
-- [x] **Phase 1**：统一数据管线（`utils/seed.py`、`utils/config.py`、`data/mask_to_box.py`、`data/parsers.py`、`scripts/generate_splits.py`、`data/datasets.py`、`data/corruptions.py`）+ 5 数据集真实压缩包只读核验与全量单元测试
-- [x] **Phase 2**：四大骨干接口 + FODA 适配器（2D Haar DWT + Strip DWConv + $W_{\text{up}}$ 通道子空间正交 + GCTI）+ 三任务解码头 + `mtl_net.py` + RTX 3050 Ti AMP 1-batch 前向/反向 Dry-Run 与全量单元测试
-- [x] **Phase 3**：三任务不平衡感知损失（含全无缺陷 Batch 防护）+ 分层冲突梯度矫正（LCGR，支持 `grad_accum_steps` 与近零/非有限防护）+ 修正公式 UDW + SOTA 架构与优化基线库 + 全指标/统计检验 + AMP 训练（无损 `--resume`）/评测/机理诊断引擎与全量单元测试
-- [ ] **Phase 4**：Featurize 云端部署脚本 + NEU-Seg / KolektorSDD2 首批验证 + 5 数据集全量 7 大实验推进
-
-## 本地验证与数据划分快速命令
-
-```bash
-# 运行全部单元测试（无 pytest 时兼容 python -m unittest）
-pytest tests/ -v
-# 或
-python -m unittest discover -s tests -v
-
-# 一键生成全部 5 个数据集的确定性固定划分 JSON（支持解压目录或只读 .zip）
-python scripts/generate_splits.py --dataset all --source /home/featurize/data --seed 42
-```
+- [x] **Phase 1**：统一数据管线（5 数据集真实压缩包只读核验、形态学派框、11 份固定划分 JSON、Industrial-C 与单元测试）
+- [x] **Phase 2**：四大骨干接口 + FODA 适配器（2D Haar DWT + Strip DWConv + $W_{\text{up}}$ 通道子空间正交 + GCTI）+ 三任务解码头 + RTX 3050 Ti AMP Dry-Run
+- [x] **Phase 3**：三任务不平衡感知损失（含全无缺陷 Batch 防护）+ 分层冲突梯度矫正（LCGR，支持 `grad_accum_steps`）+ 修正公式 UDW + SOTA 架构/注意力/优化基线库 + 全指标/统计检验 + 无损 `--resume` AMP 训练/评测/机理诊断引擎
+- [x] **Phase 4**：`fg_iou` 选模加固与 `det_eval_backend` 留痕 + 4 大标准化 CLI（`train.py`/`eval.py`/`diagnose.py`/`aggregate_results.py`）+ 48 份 `E1–E7` 零悬空 YAML 矩阵 + Featurize 云端一键部署/波次执行脚本与端到端闭环验收

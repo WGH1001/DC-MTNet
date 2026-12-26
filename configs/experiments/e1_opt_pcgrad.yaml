@@ -1,0 +1,25 @@
+# E1 MTL Optimization Baseline: PCGrad (Yu et al., NeurIPS 2020)
+_base_:
+  - "../train_defaults.yaml"
+  - "../datasets/neu_seg.yaml"
+  - "../models/dc_mtnet_convnext.yaml"
+
+experiment:
+  name: "e1_opt_pcgrad"
+
+model:
+  name: "hard_sharing"
+  adapter:
+    type: "none"
+    use_gcti: false
+    orth_weight: 0.0
+  heads:
+    det:
+      use_mask_guided_assign: false
+
+optim:
+  weighting:
+    method: "equal"
+  grad_rectifier:
+    method: "pcgrad"
+    log_grad_conflicts: true

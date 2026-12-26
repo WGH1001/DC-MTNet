@@ -1,0 +1,13 @@
+# E1 Cross-Backbone Generalization: DC-MTNet on MobileNetV3-Large (rank=16, <5% adapter ratio)
+_base_:
+  - "../train_defaults.yaml"
+  - "../datasets/neu_seg.yaml"
+  - "../models/dc_mtnet_mobilenet.yaml"
+
+experiment:
+  name: "e1_backbone_mobilenet_v3"
+
+model:
+  heads:
+    det:
+      use_mask_guided_assign: false

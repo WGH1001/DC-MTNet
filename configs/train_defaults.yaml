@@ -1,0 +1,53 @@
+# Shared Training, Optimizer, Loss, and Evaluation Defaults (Inherited by configs/experiments/*.yaml)
+experiment:
+  name: "dc_mtnet_default"
+  seed: 42
+
+loss:
+  cls:
+    label_smoothing: 0.05
+  seg:
+    focal_gamma: 2.0
+    focal_weight: 1.0
+    dice_weight: 1.0
+    dice_smooth: 1.0
+  det:
+    focal_alpha: 0.25
+    focal_gamma: 2.0
+    cls_weight: 1.0
+    reg_weight: 1.0
+    ctr_weight: 1.0
+
+optim:
+  lr: 0.0003
+  weight_decay: 0.01
+  backbone_lr_scale: 1.0
+  warmup_epochs: 5
+  min_lr_ratio: 0.01
+  weighting:
+    method: "udw"
+    temperature: 2.0
+    ema_alpha: 0.8
+    min_log_var: -4.0
+    max_log_var: 4.0
+  grad_rectifier:
+    method: "lcgr"
+    conflict_thresh: 0.0
+    use_magnitude_preserving: true
+    max_scale: 2.0
+    log_grad_conflicts: true
+
+train:
+  seed: 42
+  amp: true
+  amp_dtype: "fp16"
+  amp_init_scale: 1024.0
+  clip_grad_norm: 5.0
+  eval_interval: 1
+  num_workers: 4
+  use_tensorboard: true
+
+eval:
+  det_conf_thresh: 0.05
+  det_nms_iou: 0.50
+  det_max_det: 100

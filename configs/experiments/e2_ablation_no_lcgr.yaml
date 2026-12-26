@@ -1,0 +1,11 @@
+# E2 Component Ablation: DC-MTNet w/o LCGR Gradient Rectification
+_base_:
+  - "./e1_neu_seg_dc_mtnet.yaml"
+
+experiment:
+  name: "e2_ablation_no_lcgr"
+
+optim:
+  grad_rectifier:
+    method: "none"
+    log_grad_conflicts: true

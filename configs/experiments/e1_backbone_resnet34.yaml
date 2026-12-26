@@ -1,0 +1,13 @@
+# E1 Cross-Backbone Generalization: DC-MTNet on ResNet34
+_base_:
+  - "../train_defaults.yaml"
+  - "../datasets/neu_seg.yaml"
+  - "../models/dc_mtnet_resnet34.yaml"
+
+experiment:
+  name: "e1_backbone_resnet34"
+
+model:
+  heads:
+    det:
+      use_mask_guided_assign: false

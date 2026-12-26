@@ -1,0 +1,10 @@
+# E2 Attention Replacement Ablation: Replace FODA with Coordinate Attention (CA)
+_base_:
+  - "./e1_neu_seg_dc_mtnet.yaml"
+
+experiment:
+  name: "e2_attn_ca"
+
+model:
+  adapter:
+    type: "ca"

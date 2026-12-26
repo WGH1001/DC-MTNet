@@ -1,0 +1,11 @@
+# E3 Mechanism Diagnostics (Stage 1-4 Grad Conflict Curves + Linear CKA + GCTI Alphas)
+_base_:
+  - "./e1_neu_seg_dc_mtnet.yaml"
+
+experiment:
+  name: "e3_diagnostics_neu_seg"
+
+optim:
+  grad_rectifier:
+    method: "lcgr"
+    log_grad_conflicts: true

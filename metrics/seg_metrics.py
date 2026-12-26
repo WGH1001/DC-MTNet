@@ -82,10 +82,11 @@ class SegmentationMeter:
         fg_dice = float(np.nanmean(per_class_dice[1:])) if bool(valid_fg.any()) else 0.0
 
         return {
-            "mIoU": miou,
-            "macro_dice": macro_dice,
+            "fg_iou": fg_miou,
             "fg_mIoU": fg_miou,
             "fg_dice": fg_dice,
+            "mIoU": miou,
+            "macro_dice": macro_dice,
             "per_class_iou": [0.0 if np.isnan(v) else float(v) for v in per_class_iou],
             "per_class_dice": [0.0 if np.isnan(v) else float(v) for v in per_class_dice],
         }

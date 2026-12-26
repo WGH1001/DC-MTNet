@@ -1,0 +1,14 @@
+# E1 Optional 5th Cross-Material Dataset: DC-MTNet ([cls, det], Board-Disjoint) on PKU-Market-PCB
+_base_:
+  - "../train_defaults.yaml"
+  - "../models/dc_mtnet_convnext.yaml"
+  - "../datasets/pku_pcb.yaml"
+
+experiment:
+  name: "e1_pku_pcb_dc_mtnet"
+
+model:
+  tasks: ["cls", "det"]
+  heads:
+    det:
+      use_mask_guided_assign: false

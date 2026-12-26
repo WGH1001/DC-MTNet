@@ -1,0 +1,2 @@
+# Enforce Unix LF line endings on Featurize Linux shell scripts across Windows/Linux Git checkouts
+*.sh text eol=lf

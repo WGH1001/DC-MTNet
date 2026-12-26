@@ -1,0 +1,13 @@
+# E1 Main Proposed: DC-MTNet (ConvNeXt-Tiny + FODA + LCGR + UDW) on Severstal Steel (256x1024, accum=4)
+_base_:
+  - "../train_defaults.yaml"
+  - "../datasets/severstal.yaml"
+  - "../models/dc_mtnet_convnext.yaml"
+
+experiment:
+  name: "e1_severstal_dc_mtnet"
+
+model:
+  heads:
+    det:
+      use_mask_guided_assign: false

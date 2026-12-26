@@ -166,6 +166,9 @@ class Evaluator:
             metrics["seg"] = seg_meter.compute()
         if det_meter is not None:
             metrics["det"] = det_meter.compute()
+            metrics["det_eval_backend"] = metrics["det"].get("backend")
+        else:
+            metrics["det_eval_backend"] = None
 
         metrics["primary_scores"] = extract_primary_task_scores(metrics, self.tasks)
         metrics["composite_score"] = compute_composite_score(metrics, self.tasks)

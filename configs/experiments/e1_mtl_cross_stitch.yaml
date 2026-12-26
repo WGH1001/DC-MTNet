@@ -1,0 +1,25 @@
+# E1 MTL Architecture Baseline: Cross-Stitch Networks (Misra et al., CVPR 2016)
+_base_:
+  - "../train_defaults.yaml"
+  - "../datasets/neu_seg.yaml"
+  - "../models/dc_mtnet_convnext.yaml"
+
+experiment:
+  name: "e1_mtl_cross_stitch"
+
+model:
+  name: "cross_stitch"
+  heads:
+    det:
+      use_mask_guided_assign: false
+
+optim:
+  weighting:
+    method: "equal"
+  grad_rectifier:
+    method: "none"
+    log_grad_conflicts: false
+
+train:
+  batch_size: 8
+  grad_accum_steps: 2

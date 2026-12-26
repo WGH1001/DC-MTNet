@@ -1,0 +1,6 @@
+# E7 Statistical Significance, 6-Panel Interpretability Comparison & Top-20 Failure Cases
+_base_:
+  - "./e1_neu_seg_dc_mtnet.yaml"
+
+experiment:
+  name: "e7_stats_vis_neu_seg"

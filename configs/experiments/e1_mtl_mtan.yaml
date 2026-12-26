@@ -1,0 +1,23 @@
+# E1 MTL Architecture Baseline: MTAN (Liu et al., CVPR 2019)
+_base_:
+  - "../train_defaults.yaml"
+  - "../datasets/neu_seg.yaml"
+  - "../models/dc_mtnet_convnext.yaml"
+
+experiment:
+  name: "e1_mtl_mtan"
+
+model:
+  name: "mtan"
+  adapter:
+    attn_dim: 64
+  heads:
+    det:
+      use_mask_guided_assign: false
+
+optim:
+  weighting:
+    method: "equal"
+  grad_rectifier:
+    method: "none"
+    log_grad_conflicts: false

@@ -451,7 +451,7 @@ def build_grad_rectifier(cfg: Dict[str, Any], tasks: Sequence[str]) -> BaseGradR
     opt_cfg = cfg.get("optim", {})
     g_cfg = opt_cfg.get("grad_rectifier", {})
     method = str(g_cfg.get("method", "lcgr")).strip().lower()
-    seed = int(cfg.get("experiment", {}).get("seed", 42))
+    seed = int(cfg.get("train", {}).get("seed", cfg.get("experiment", {}).get("seed", 42)))
     log_conflicts = bool(g_cfg.get("log_grad_conflicts", False))
 
     if len(tasks) < 2 or method == "none":

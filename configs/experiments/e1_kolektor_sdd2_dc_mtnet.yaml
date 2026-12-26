@@ -1,0 +1,13 @@
+# E1 Main Proposed: DC-MTNet (ConvNeXt-Tiny + FODA + LCGR + UDW) on KolektorSDD2 (512x256 portrait)
+_base_:
+  - "../train_defaults.yaml"
+  - "../datasets/kolektor_sdd2.yaml"
+  - "../models/dc_mtnet_convnext.yaml"
+
+experiment:
+  name: "e1_kolektor_sdd2_dc_mtnet"
+
+model:
+  heads:
+    det:
+      use_mask_guided_assign: false

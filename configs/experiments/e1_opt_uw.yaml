@@ -1,0 +1,25 @@
+# E1 MTL Optimization Baseline: Homoscedastic Uncertainty Weighting (UW, Kendall et al. 2018)
+_base_:
+  - "../train_defaults.yaml"
+  - "../datasets/neu_seg.yaml"
+  - "../models/dc_mtnet_convnext.yaml"
+
+experiment:
+  name: "e1_opt_uw"
+
+model:
+  name: "hard_sharing"
+  adapter:
+    type: "none"
+    use_gcti: false
+    orth_weight: 0.0
+  heads:
+    det:
+      use_mask_guided_assign: false
+
+optim:
+  weighting:
+    method: "uw"
+  grad_rectifier:
+    method: "none"
+    log_grad_conflicts: false

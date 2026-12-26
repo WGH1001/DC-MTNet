@@ -1,0 +1,24 @@
+# E1 MTL Architecture Baseline: Polyhistor-style Hypernetwork Adapters (Liu et al., NeurIPS 2022)
+_base_:
+  - "../train_defaults.yaml"
+  - "../datasets/neu_seg.yaml"
+  - "../models/dc_mtnet_convnext.yaml"
+
+experiment:
+  name: "e1_mtl_polyhistor"
+
+model:
+  name: "polyhistor"
+  adapter:
+    rank: 32
+    emb_dim: 16
+  heads:
+    det:
+      use_mask_guided_assign: false
+
+optim:
+  weighting:
+    method: "equal"
+  grad_rectifier:
+    method: "none"
+    log_grad_conflicts: false

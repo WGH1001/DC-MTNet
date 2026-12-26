@@ -119,7 +119,7 @@ def build_loss_bundle(cfg: Dict[str, Any], tasks: Sequence[str]) -> MultiTaskLos
         cls_mode=data_cfg.get("cls_mode", "multilabel"),
         num_seg_classes=int(data_cfg.get("num_seg_classes", 4)),
         cls_label_smoothing=float(cls_cfg.get("label_smoothing", 0.05)),
-        cls_pos_weight=cls_cfg.get("pos_weight", None),
+        cls_pos_weight=cls_cfg.get("pos_weight", data_cfg.get("cls_pos_weight", None)),
         seg_focal_gamma=float(seg_cfg.get("focal_gamma", 2.0)),
         seg_focal_weight=float(seg_cfg.get("focal_weight", 1.0)),
         seg_dice_weight=float(seg_cfg.get("dice_weight", 1.0)),

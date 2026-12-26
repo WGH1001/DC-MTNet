@@ -1,0 +1,6 @@
+# E4 Industrial-C Pure-Inference Robustness Evaluation (5 Corruptions x 5 Severities -> mRR)
+_base_:
+  - "./e1_neu_seg_dc_mtnet.yaml"
+
+experiment:
+  name: "e4_industrial_c_neu_seg"

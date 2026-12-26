@@ -187,7 +187,7 @@ class DetectionMeter:
         total_gts = sum(rec["gt_boxes"].shape[0] for rec in self._records)
         total_preds = sum(rec["pred_boxes"].shape[0] for rec in self._records)
         if total_gts == 0 or total_preds == 0:
-            return {"mAP50": 0.0, "mAP50_95": 0.0, "AR100": 0.0, "backend": "coco101_numpy"}
+            return {"mAP50": 0.0, "mAP50_95": 0.0, "AR100": 0.0, "backend": "numpy_fallback"}
 
         aps_per_cls_thr = np.full((self.num_classes, len(iou_thresholds)), np.nan, dtype=np.float64)
         ars_per_cls_thr = np.full((self.num_classes, len(iou_thresholds)), np.nan, dtype=np.float64)
@@ -266,7 +266,7 @@ class DetectionMeter:
             "mAP50": map50,
             "mAP50_95": map50_95,
             "AR100": ar100,
-            "backend": "coco101_numpy",
+            "backend": "numpy_fallback",
         }
 
     def compute(self) -> Dict[str, Any]:

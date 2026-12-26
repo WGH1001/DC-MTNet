@@ -1,0 +1,10 @@
+# E2 Component Ablation: DC-MTNet w/o Strip Depthwise Convolution Branch
+_base_:
+  - "./e1_neu_seg_dc_mtnet.yaml"
+
+experiment:
+  name: "e2_ablation_no_strip"
+
+model:
+  adapter:
+    use_strip: false

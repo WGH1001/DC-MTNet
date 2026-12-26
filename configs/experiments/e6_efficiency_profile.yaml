@@ -1,0 +1,6 @@
+# E6 Inference Efficiency & Edge Deployment Benchmark (fvcore FLOPs, Params, Peak VRAM, Batch=1 FPS)
+_base_:
+  - "./e1_neu_seg_dc_mtnet.yaml"
+
+experiment:
+  name: "e6_efficiency_profile"

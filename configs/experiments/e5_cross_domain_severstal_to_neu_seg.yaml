@@ -1,0 +1,15 @@
+# E5 Cross-Domain Transfer: Severstal Steel Pretrained -> NEU-Seg Fine-Tuning
+# Invoke with: python train.py --config configs/experiments/e5_cross_domain_severstal_to_neu_seg.yaml --init-from outputs/e1_severstal_dc_mtnet/seed_42/best.pth
+_base_:
+  - "./e1_neu_seg_dc_mtnet.yaml"
+
+experiment:
+  name: "e5_cross_domain_severstal_to_neu_seg"
+
+optim:
+  lr: 0.0001
+  backbone_lr_scale: 0.5
+  warmup_epochs: 3
+
+train:
+  epochs: 80

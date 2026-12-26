@@ -424,9 +424,25 @@ class Trainer:
                 amp_dtype=self.amp_dtype,
             )
 
+        det_backend = (
+            (test_metrics or {}).get("det_eval_backend")
+            if test_metrics is not None
+            else last_val_metrics.get("det_eval_backend")
+        )
         summary = {
+            "experiment_name": self.cfg.get("experiment", {}).get("name", self.output_dir.name),
+            "dataset": self.cfg.get("data", {}).get("name", "unknown"),
+            "model_name": self.cfg.get("model", {}).get("name", "dc_mtnet"),
+            "backbone": self.cfg.get("model", {}).get("backbone", "convnext_tiny"),
+            "adapter_type": self.cfg.get("model", {}).get("adapter", {}).get("type", "foda"),
+            "weighting_method": self.cfg.get("optim", {}).get("weighting", {}).get("method", "udw"),
+            "rectifier_method": self.cfg.get("optim", {}).get("grad_rectifier", {}).get("method", "lcgr"),
+            "seed": int(
+                self.cfg.get("train", {}).get("seed", self.cfg.get("experiment", {}).get("seed", 42))
+            ),
             "best_epoch": self.best_epoch,
             "best_composite_score": self.best_score,
+            "det_eval_backend": det_backend,
             "last_val_metrics": last_val_metrics,
             "test_metrics": test_metrics,
             "tasks": self.tasks,
