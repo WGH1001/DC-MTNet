@@ -42,6 +42,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--split", type=str, default="test", choices=("val", "test"))
     parser.add_argument("--industrial-c", action="store_true", help="Run E4 Industrial-C corruption benchmark.")
     parser.add_argument(
+        "--no-overwrite-summary",
+        action="store_true",
+        help="Do not overwrite an existing test_summary.json in output_dir (protects multi-seed metadata).",
+    )
+    parser.add_argument(
         "--corruptions",
         nargs="+",
         default=list(CORRUPTION_TYPES),
@@ -153,33 +158,37 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
     )
 
     summary_path = out_dir / "test_summary.json"
+    summary_exists = summary_path.is_file()
+    skip_summary_write = bool(args.no_overwrite_summary) or (bool(args.industrial_c) and summary_exists)
+
     summary: Dict[str, Any] = {}
-    if summary_path.is_file():
+    if summary_exists:
         with summary_path.open("r", encoding="utf-8") as f:
             summary = json.load(f)
 
-    summary.update(
-        {
-            "experiment_name": cfg.get("experiment", {}).get("name", out_dir.name),
-            "dataset": cfg.get("data", {}).get("name", "unknown"),
-            "model_name": cfg.get("model", {}).get("name", "dc_mtnet"),
-            "backbone": cfg.get("model", {}).get("backbone", "convnext_tiny"),
-            "adapter_type": cfg.get("model", {}).get("adapter", {}).get("type", "foda"),
-            "weighting_method": cfg.get("optim", {}).get("weighting", {}).get("method", "udw"),
-            "rectifier_method": cfg.get("optim", {}).get("grad_rectifier", {}).get("method", "lcgr"),
-            "seed": seed,
-            "tasks": tasks,
-            "eval_split": args.split,
-            "checkpoint": str(Path(args.checkpoint).resolve()) if args.checkpoint else None,
-            "det_eval_backend": test_metrics.get("det_eval_backend"),
-            "test_metrics": test_metrics,
-        }
-    )
-    if "best_composite_score" not in summary:
-        summary["best_composite_score"] = float(test_metrics["composite_score"])
+    if not skip_summary_write:
+        summary.update(
+            {
+                "experiment_name": cfg.get("experiment", {}).get("name", out_dir.name),
+                "dataset": cfg.get("data", {}).get("name", "unknown"),
+                "model_name": cfg.get("model", {}).get("name", "dc_mtnet"),
+                "backbone": cfg.get("model", {}).get("backbone", "convnext_tiny"),
+                "adapter_type": cfg.get("model", {}).get("adapter", {}).get("type", "foda"),
+                "weighting_method": cfg.get("optim", {}).get("weighting", {}).get("method", "udw"),
+                "rectifier_method": cfg.get("optim", {}).get("grad_rectifier", {}).get("method", "lcgr"),
+                "seed": seed,
+                "tasks": tasks,
+                "eval_split": args.split,
+                "checkpoint": str(Path(args.checkpoint).resolve()) if args.checkpoint else None,
+                "det_eval_backend": test_metrics.get("det_eval_backend"),
+                "test_metrics": test_metrics,
+            }
+        )
+        if "best_composite_score" not in summary:
+            summary["best_composite_score"] = float(test_metrics["composite_score"])
 
-    with summary_path.open("w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2, ensure_ascii=False)
+        with summary_path.open("w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2, ensure_ascii=False)
 
     result_bundle: Dict[str, Any] = {"test_summary": summary, "test_summary_path": str(summary_path)}
 
@@ -195,6 +204,7 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
             base_seed=seed,
             use_amp=use_amp,
             amp_dtype=amp_dtype,
+            clean_metrics=test_metrics,
         )
         ind_c_path = out_dir / "industrial_c_summary.json"
         with ind_c_path.open("w", encoding="utf-8") as f:

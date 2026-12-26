@@ -192,16 +192,20 @@ class Evaluator:
         base_seed: int = 42,
         use_amp: bool = True,
         amp_dtype: torch.dtype = torch.float16,
+        clean_metrics: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Pure-inference evaluation across Industrial-C (5 corruptions x 5 severities) and mRR."""
-        clean_loader = DataLoader(
-            dataset,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=num_workers,
-            collate_fn=multitask_collate_fn,
-        )
-        clean_res = self.evaluate(model, clean_loader, device=device, use_amp=use_amp, amp_dtype=amp_dtype)
+        if clean_metrics is not None:
+            clean_res = clean_metrics
+        else:
+            clean_loader = DataLoader(
+                dataset,
+                batch_size=batch_size,
+                shuffle=False,
+                num_workers=num_workers,
+                collate_fn=multitask_collate_fn,
+            )
+            clean_res = self.evaluate(model, clean_loader, device=device, use_amp=use_amp, amp_dtype=amp_dtype)
 
         has_hook = hasattr(dataset, "corruption_fn")
         orig_hook = getattr(dataset, "corruption_fn", None) if has_hook else None

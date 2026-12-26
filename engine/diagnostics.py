@@ -6,6 +6,7 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import cv2
@@ -425,7 +426,8 @@ class DiagnosticsEngine:
                 for ax in axes:
                     ax.axis("off")
                 fig.tight_layout()
-                img_p = out_dir / f"failure_{rank_idx + 1:02d}_{meta_entry['sample_id']}.png"
+                safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(meta_entry["sample_id"])).strip("_") or f"idx_{rank_idx}"
+                img_p = out_dir / f"failure_{rank_idx + 1:02d}_{safe_sid}.png"
                 fig.savefig(img_p, bbox_inches="tight")
                 plt.close(fig)
                 saved_images.append(str(img_p))

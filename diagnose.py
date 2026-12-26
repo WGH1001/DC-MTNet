@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -157,10 +158,11 @@ def run_diagnose(args: argparse.Namespace) -> Dict[str, Any]:
             if produced >= target_n:
                 break
             sid = batch.get("meta", [{} for _ in range(b_size)])[i].get("sample_id", f"idx_{produced:02d}")
+            safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(sid)).strip("_") or f"idx_{produced:02d}"
             p = DiagnosticsEngine.generate_six_panel_comparison(
                 model=model,
                 batch=batch,
-                save_path=six_dir / f"six_panel_{produced:02d}_{sid}.png",
+                save_path=six_dir / f"six_panel_{produced:02d}_{safe_sid}.png",
                 device=device,
                 sample_idx=i,
                 baseline_model=baseline_model,

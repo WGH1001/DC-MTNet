@@ -26,9 +26,30 @@ run_train_guarded() {
   fi
 
   local resume_args=()
+  local extra_args=()
   if [[ -f "${run_dir}/last.pth" ]]; then
     echo "[Wave2] AUTO-RESUME: ${run_dir}/last.pth"
     resume_args=(--resume "${run_dir}/last.pth")
+    # Filter out --init-from / --init-skip-heads when resuming to avoid mutual-exclusion ValueError
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --init-from)
+          shift 2
+          ;;
+        --init-from=*)
+          shift 1
+          ;;
+        --init-skip-heads)
+          shift 1
+          ;;
+        *)
+          extra_args+=("$1")
+          shift 1
+          ;;
+      esac
+    done
+  else
+    extra_args=("$@")
   fi
 
   local ds_args=()
@@ -38,11 +59,12 @@ run_train_guarded() {
 
   python3 train.py \
     --config "${cfg_path}" \
-    "${ds_args[@]}" \
+    ${ds_args[@]+"${ds_args[@]}"} \
     --data-root "${ds_root}" \
     --output-dir "${run_dir}" \
     --override "experiment.name=${exp_name}" "train.seed=${seed}" \
-    "${resume_args[@]}" "$@"
+    ${resume_args[@]+"${resume_args[@]}"} \
+    ${extra_args[@]+"${extra_args[@]}"}
 }
 
 refresh_summary() {
@@ -91,7 +113,23 @@ for ds in "${CORE_DATASETS[@]}"; do
     for pair in "${E1_BASELINES[@]}"; do
       tag="${pair%%:*}"
       cfg="${pair#*:}"
-      run_train_guarded "e1_${ds}_${tag}" "${cfg}" "${ds_cfg}" "${ds_root}" "${seed}"
+      # Keep effective BS=16 for 3x-backbone Cross-Stitch to prevent 24GB VRAM OOM
+      cs_ov=()
+      if [[ "${tag}" == "cross_stitch" ]]; then
+        case "${ds}" in
+          neu_seg|magnetic_tile)
+            cs_ov=(--override "train.batch_size=8" "train.grad_accum_steps=2")
+            ;;
+          kolektor_sdd2)
+            cs_ov=(--override "train.batch_size=4" "train.grad_accum_steps=4")
+            ;;
+          severstal)
+            cs_ov=(--override "train.batch_size=2" "train.grad_accum_steps=8")
+            ;;
+        esac
+      fi
+      run_train_guarded "e1_${ds}_${tag}" "${cfg}" "${ds_cfg}" "${ds_root}" "${seed}" \
+        ${cs_ov[@]+"${cs_ov[@]}"}
     done
     run_train_guarded "e1_${ds}_dc_mtnet" "configs/experiments/e1_${ds}_dc_mtnet.yaml" "" "${ds_root}" "${seed}"
   done
@@ -99,22 +137,34 @@ for ds in "${CORE_DATASETS[@]}"; do
 done
 
 # Cross-Backbone Generalization on NEU-Seg (Swin-Tiny, ResNet34, MobileNetV3-Large)
+# Includes same-backbone STL (cls/seg/det) & Hard-Sharing baselines so aggregate_results.py computes exact Delta_m
 NEU_ROOT="${DATA_ROOT}/NEU-Seg"
-for bb_cfg in \
-  "e1_backbone_swin_tiny:configs/experiments/e1_backbone_swin_tiny.yaml" \
-  "e1_backbone_resnet34:configs/experiments/e1_backbone_resnet34.yaml" \
-  "e1_backbone_mobilenet_v3:configs/experiments/e1_backbone_mobilenet_v3.yaml"; do
-  tag="${bb_cfg%%:*}"
-  cfg="${bb_cfg#*:}"
+for bb_spec in \
+  "swin_tiny:swin_tiny:configs/experiments/e1_backbone_swin_tiny.yaml:" \
+  "resnet34:resnet34:configs/experiments/e1_backbone_resnet34.yaml:" \
+  "mobilenet_v3:mobilenet_v3_large:configs/experiments/e1_backbone_mobilenet_v3.yaml:model.adapter.rank=16"; do
+  IFS=":" read -r bb_tag bb_name dc_cfg rank_ov <<< "${bb_spec}"
+  bb_ov=("model.backbone=${bb_name}")
+  if [[ -n "${rank_ov}" ]]; then
+    bb_ov+=("${rank_ov}")
+  fi
   for seed in "${SEEDS[@]}"; do
-    run_train_guarded "${tag}" "${cfg}" "" "${NEU_ROOT}" "${seed}"
+    run_train_guarded "e1_neu_seg_${bb_tag}_stl_cls"      "configs/experiments/e1_stl_cls.yaml"          "" "${NEU_ROOT}" "${seed}" --override "${bb_ov[@]}"
+    run_train_guarded "e1_neu_seg_${bb_tag}_stl_seg"      "configs/experiments/e1_stl_seg.yaml"          "" "${NEU_ROOT}" "${seed}" --override "${bb_ov[@]}"
+    run_train_guarded "e1_neu_seg_${bb_tag}_stl_det"      "configs/experiments/e1_stl_det.yaml"          "" "${NEU_ROOT}" "${seed}" --override "${bb_ov[@]}"
+    run_train_guarded "e1_neu_seg_${bb_tag}_hard_sharing" "configs/experiments/e1_mtl_hard_sharing.yaml" "" "${NEU_ROOT}" "${seed}" --override "${bb_ov[@]}"
+    run_train_guarded "e1_backbone_${bb_tag}"             "${dc_cfg}"                                    "" "${NEU_ROOT}" "${seed}"
   done
 done
 
 if [[ "${INCLUDE_PCB}" == "1" ]]; then
   PCB_ROOT="${DATA_ROOT}/PKU-Market-PCB"
+  PCB_DS="configs/datasets/pku_pcb.yaml"
   for seed in "${SEEDS[@]}"; do
-    run_train_guarded "e1_pku_pcb_dc_mtnet" "configs/experiments/e1_pku_pcb_dc_mtnet.yaml" "" "${PCB_ROOT}" "${seed}"
+    run_train_guarded "e1_pku_pcb_stl_cls"      "configs/experiments/e1_stl_cls.yaml"          "${PCB_DS}" "${PCB_ROOT}" "${seed}"
+    run_train_guarded "e1_pku_pcb_stl_det"      "configs/experiments/e1_stl_det.yaml"          "${PCB_DS}" "${PCB_ROOT}" "${seed}"
+    run_train_guarded "e1_pku_pcb_hard_sharing" "configs/experiments/e1_mtl_hard_sharing.yaml" "${PCB_DS}" "${PCB_ROOT}" "${seed}"
+    run_train_guarded "e1_pku_pcb_dc_mtnet"     "configs/experiments/e1_pku_pcb_dc_mtnet.yaml" ""          "${PCB_ROOT}" "${seed}"
   done
 fi
 refresh_summary "E1_ALL"
@@ -188,24 +238,20 @@ done
 # BLOCK E4: Industrial-C Pure-Inference Corruption Robustness (5 x 5 -> mRR)
 # ==============================================================================
 for ds in "neu_seg" "kolektor_sdd2" "magnetic_tile"; do
-  ds_cfg="${DS_YAML[${ds}]}"
   ds_root="${DATA_ROOT}/${DS_FOLDER[${ds}]}"
   for tag in "hard_sharing" "mtan" "opt_pcgrad" "dc_mtnet"; do
     exp_name="e1_${ds}_${tag}"
-    cfg_path="configs/experiments/e1_${ds}_dc_mtnet.yaml"
-    [[ "${tag}" == "hard_sharing" ]] && cfg_path="configs/experiments/e1_mtl_hard_sharing.yaml"
-    [[ "${tag}" == "mtan" ]] && cfg_path="configs/experiments/e1_mtl_mtan.yaml"
-    [[ "${tag}" == "opt_pcgrad" ]] && cfg_path="configs/experiments/e1_opt_pcgrad.yaml"
     for seed in "${SEEDS[@]}"; do
       run_dir="${OUT_BASE}/${exp_name}/seed_${seed}"
-      if [[ -f "${run_dir}/best.pth" ]] && [[ ! -f "${run_dir}/industrial_c_summary.json" ]]; then
+      resolved_cfg="${run_dir}/config_resolved.yaml"
+      if [[ -f "${run_dir}/best.pth" ]] && [[ -f "${resolved_cfg}" ]] && [[ ! -f "${run_dir}/industrial_c_summary.json" ]]; then
         python3 eval.py \
-          --config "${cfg_path}" \
-          --dataset-config "${ds_cfg}" \
+          --config "${resolved_cfg}" \
           --checkpoint "${run_dir}/best.pth" \
           --data-root "${ds_root}" \
           --output-dir "${run_dir}" \
-          --industrial-c
+          --industrial-c \
+          --no-overwrite-summary
       fi
     done
   done

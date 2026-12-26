@@ -292,7 +292,11 @@ class Trainer:
             # GradNorm baseline updates task weights wrt shared Stage 4 before main backward
             if isinstance(self.weighter, GradNormWeighter) and is_step_boundary:
                 stage_params = self.model.get_backbone_stage_params(trainable_only=True)
-                self.weighter.update_weights(raw_losses, stage_params.get(STAGE_NAMES[-1], []))
+                self.weighter.update_weights(
+                    raw_losses,
+                    stage_params.get(STAGE_NAMES[-1], []),
+                    scaler=self.scaler,
+                )
 
             weighted_losses, weight_logs = self.weighter.compute_weighted_losses(raw_losses)
             l_orth = outputs.get("l_orth")

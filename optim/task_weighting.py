@@ -302,11 +302,18 @@ class GradNormWeighter(BaseTaskWeighter):
         self,
         raw_losses: Dict[str, torch.Tensor],
         shared_last_params: Sequence[nn.Parameter],
+        scaler: Optional[torch.amp.GradScaler] = None,
     ) -> None:
         """Perform one GradNorm weight update using gradient norms wrt last shared backbone stage."""
         active_indices = [idx for idx, t in enumerate(self.tasks) if t in raw_losses]
-        if len(active_indices) < 2 or not shared_last_params or self.init_losses is None:
+        if len(active_indices) < 2 or not shared_last_params:
             return
+
+        if self.init_losses is None:
+            self.init_losses = {
+                self.tasks[idx]: max(float(raw_losses[self.tasks[idx]].detach().item()), 1e-6)
+                for idx in active_indices
+            }
 
         grad_norms: List[torch.Tensor] = []
         rel_losses: List[float] = []
@@ -314,14 +321,19 @@ class GradNormWeighter(BaseTaskWeighter):
         if not valid_params:
             return
 
+        use_scaler = scaler is not None and scaler.is_enabled()
+        inv_scale = (1.0 / max(float(scaler.get_scale()), 1e-12)) if use_scaler else 1.0
+
         for idx in active_indices:
             t = self.tasks[idx]
             w_t = self.task_weights[idx].clamp(min=0.05)
             l_t = raw_losses[t].float()
             # Linearity identity: ||grad_W(w_t * L_t)||_2 = w_t * ||grad_W(L_t)||_2
-            # Avoids second-order autograd graph & preserves L_t graph for main backward
+            # Avoids second-order autograd graph & preserves L_t graph for main backward.
+            # Under FP16 AMP, differentiate scaler.scale(l_t) and divide by scale to prevent underflow.
+            loss_for_grad = scaler.scale(l_t) if use_scaler else l_t
             grads = torch.autograd.grad(
-                l_t,
+                loss_for_grad,
                 valid_params,
                 retain_graph=True,
                 create_graph=False,
@@ -330,7 +342,8 @@ class GradNormWeighter(BaseTaskWeighter):
             sq_sum = 0.0
             for g in grads:
                 if g is not None:
-                    sq_sum += float(g.detach().float().pow(2).sum().item())
+                    g_unscaled = g.detach().float() * inv_scale if use_scaler else g.detach().float()
+                    sq_sum += float(g_unscaled.pow(2).sum().item())
             raw_norm = math.sqrt(sq_sum + 1e-12)
             if not math.isfinite(raw_norm):
                 return

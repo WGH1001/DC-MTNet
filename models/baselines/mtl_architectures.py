@@ -238,7 +238,6 @@ class CrossStitchNet(nn.Module):
         )
         # Keep alias to first backbone for channel/stride metadata compatibility
         ref_bb = self.backbones[self.tasks[0]]
-        self.backbone = ref_bb
         channels = ref_bb.out_channels
         strides = ref_bb.strides
 
@@ -263,6 +262,11 @@ class CrossStitchNet(nn.Module):
             det_fpn_dim=det_fpn_dim,
             use_mask_guided_assign=self.effective_mask_guided_assign,
         )
+
+    @property
+    def backbone(self) -> nn.Module:
+        """Expose first task backbone via property without duplicating module keys in state_dict()."""
+        return self.backbones[self.tasks[0]]
 
     def get_backbone_stage_params(self, trainable_only: bool = True) -> Dict[str, List[nn.Parameter]]:
         groups: Dict[str, List[nn.Parameter]] = {st: [] for st in STAGE_NAMES}

@@ -13,15 +13,18 @@ import torch
 
 import aggregate_results
 import diagnose
-import eval as eval_cli
+from engine.diagnostics import DiagnosticsEngine
 from engine.evaluator import build_evaluator
+import eval as eval_cli
 from losses.multitask_loss import build_loss_bundle
 from metrics.det_metrics import DetectionMeter
 from metrics.mtl_summary import compute_composite_score
 from metrics.seg_metrics import SegmentationMeter
-from models.baselines.mtl_architectures import build_mtl_model
+from models.baselines.mtl_architectures import CrossStitchNet, build_mtl_model
+from models.mtl_net import DCMTNet
+import numpy as np
 from optim.grad_rectifier import build_grad_rectifier
-from optim.task_weighting import build_task_weighter
+from optim.task_weighting import GradNormWeighter, build_task_weighter
 import train as train_cli
 from utils.config import load_config
 
@@ -369,6 +372,141 @@ class TestFeaturizeScriptsIntegrity(unittest.TestCase):
             raw = p.read_bytes()
             self.assertNotIn(b"\r\n", raw, f"CRLF detected in Linux bash script {name}!")
             self.assertTrue(raw.startswith(b"#!/usr/bin/env bash\n"), f"Invalid shebang in {name}")
+
+        wave2_txt = (FEATURIZE_DIR / "run_wave2_full.sh").read_text(encoding="utf-8")
+        for token in (
+            "--no-overwrite-summary",
+            "config_resolved.yaml",
+            "--init-from)",
+            "train.batch_size=2",
+            "e1_neu_seg_${bb_tag}_stl_cls",
+            "e1_pku_pcb_stl_cls",
+            "e1_pku_pcb_stl_det",
+            "e1_pku_pcb_hard_sharing",
+        ):
+            self.assertIn(token, wave2_txt, f"Expected Phase 4.1 hotfix token missing in run_wave2_full.sh: {token}")
+
+
+class TestPhase41HotfixRegressions(unittest.TestCase):
+    def tearDown(self) -> None:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def test_eval_industrial_c_preserves_existing_seed3407_summary(self) -> None:
+        device_str = "cuda" if torch.cuda.is_available() else "cpu"
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "e1_neu_seg_hard_sharing" / "seed_3407"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            orig_summary = {
+                "experiment_name": "e1_neu_seg_hard_sharing",
+                "dataset": "neu_seg",
+                "seed": 3407,
+                "best_epoch": 17,
+                "best_composite_score": 0.7777,
+                "tasks": ["cls", "seg", "det"],
+            }
+            summary_path = run_dir / "test_summary.json"
+            summary_path.write_text(json.dumps(orig_summary, indent=2), encoding="utf-8")
+
+            # Deliberately pass YAML with default seed=42 and different experiment.name
+            eval_cli.main(
+                [
+                    "--config", str(EXP_CONFIG_DIR / "e1_mtl_hard_sharing.yaml"),
+                    "--output-dir", str(run_dir),
+                    "--dry-run", "--dry-run-size", "128",
+                    "--device", device_str,
+                    "--override", "model.backbone=mobilenet_v3_large", "model.heads.cls.hidden_dim=64",
+                    "model.heads.seg.fpn_dim=64", "model.heads.det.fpn_dim=64",
+                    "--industrial-c", "--corruptions", "gaussian_noise", "--severities", "1",
+                ]
+            )
+
+            self.assertTrue((run_dir / "industrial_c_summary.json").is_file())
+            after = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(after["seed"], 3407)
+            self.assertEqual(after["experiment_name"], "e1_neu_seg_hard_sharing")
+            self.assertEqual(after["best_epoch"], 17)
+            self.assertAlmostEqual(after["best_composite_score"], 0.7777, places=6)
+
+    def test_export_failure_cases_sanitizes_slash_sample_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "failures"
+            dummy_rgb = np.zeros((64, 64, 3), dtype=np.uint8)
+            records = [
+                {
+                    "sample_id": "MT_Blowhole/img_01",
+                    "image_rel_path": "MT_Blowhole/Imgs/img_01.jpg",
+                    "sample_fg_dice": 0.12,
+                    "missed_gt_boxes": 2,
+                    "num_gt_boxes": 2,
+                    "num_pred_boxes": 0,
+                    "image_rgb": dummy_rgb,
+                    "gt_mask": np.zeros((64, 64), dtype=np.int64),
+                    "pred_mask": np.zeros((64, 64), dtype=np.int64),
+                    "gt_boxes": np.zeros((0, 4), dtype=np.float32),
+                    "pred_boxes": np.zeros((0, 4), dtype=np.float32),
+                    "pred_scores": np.zeros((0,), dtype=np.float32),
+                }
+            ]
+            res = DiagnosticsEngine.export_failure_cases(records, save_dir=out_dir, top_k=5)
+            self.assertEqual(res["count"], 1)
+            self.assertEqual(len(res["saved_images"]), 1)
+            img_p = Path(res["saved_images"][0])
+            self.assertTrue(img_p.is_file())
+            self.assertEqual(img_p.parent.resolve(), out_dir.resolve())
+            self.assertNotIn("/", img_p.name)
+            meta = json.loads(Path(res["json_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(meta[0]["sample_id"], "MT_Blowhole/img_01")
+
+    def test_cross_stitch_state_dict_has_no_duplicate_backbone_keys(self) -> None:
+        model = CrossStitchNet(
+            backbone_name="mobilenet_v3_large",
+            pretrained=False,
+            tasks=["cls", "seg", "det"],
+            cls_hidden_dim=32,
+            seg_fpn_dim=32,
+            det_fpn_dim=32,
+        )
+        sd_keys = list(model.state_dict().keys())
+        dup_keys = [k for k in sd_keys if k.startswith("backbone.")]
+        self.assertEqual(dup_keys, [], f"Found duplicate backbone.* keys in CrossStitchNet.state_dict(): {dup_keys[:5]}")
+        self.assertIs(model.backbone, model.backbones["cls"])
+        self.assertTrue(any(k.startswith("backbones.cls.") for k in sd_keys))
+        self.assertTrue(any(k.startswith("backbones.seg.") for k in sd_keys))
+        self.assertTrue(any(k.startswith("backbones.det.") for k in sd_keys))
+
+    def test_gradnorm_step1_auto_init_and_amp_scaler_support(self) -> None:
+        use_cuda = torch.cuda.is_available()
+        device = torch.device("cuda" if use_cuda else "cpu")
+        model = DCMTNet(
+            backbone_name="mobilenet_v3_large",
+            pretrained=False,
+            tasks=["cls", "seg"],
+            adapter_rank=8,
+            cls_hidden_dim=32,
+            seg_fpn_dim=32,
+        ).to(device)
+        gn = GradNormWeighter(tasks=["cls", "seg"]).to(device)
+        scaler = torch.amp.GradScaler("cuda", init_scale=1024.0, enabled=use_cuda)
+
+        x = torch.randn(1, 3, 128, 128, device=device)
+        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
+            out = model(x)
+            raw_l = {"cls": out["cls"].float().pow(2).mean(), "seg": out["seg"].float().pow(2).mean()}
+
+        # Must auto-initialize init_losses directly inside update_weights on Step 1
+        self.assertIsNone(gn.init_losses)
+        stage4_params = model.get_backbone_stage_params()["stage4"]
+        gn.update_weights(raw_l, stage4_params, scaler=scaler)
+        self.assertIsNotNone(gn.init_losses)
+        self.assertAlmostEqual(float(gn.task_weights.sum().item()), 2.0, places=4)
+        self.assertTrue(torch.isfinite(gn.task_weights).all())
+
+        # Main AMP backward must still succeed cleanly after update_weights
+        weighted, _ = gn.compute_weighted_losses(raw_l)
+        scaler.scale(weighted["cls"] + weighted["seg"]).backward()
+        self.assertTrue(all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None))
 
 
 if __name__ == "__main__":
