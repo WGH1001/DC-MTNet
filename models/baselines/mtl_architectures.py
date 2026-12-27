@@ -202,8 +202,11 @@ class MTANNet(nn.Module):
         if "det" in self.tasks:
             outputs["det"] = self.heads["det"](task_feats["det"])
         if return_diagnostics:
+            det_feats = {t: [f.detach() for f in task_feats[t]] for t in self.tasks}
             outputs["diagnostics"] = {
-                "decoupled_low_rank": {t: [f.detach() for f in task_feats[t]] for t in self.tasks},
+                "task_output_feats": det_feats,
+                "adapter_deltas": None,
+                "decoupled_low_rank": det_feats,
                 "haar_high_freq": None,
             }
         return outputs
@@ -325,8 +328,11 @@ class CrossStitchNet(nn.Module):
         if "det" in self.tasks:
             outputs["det"] = self.heads["det"](pyramids["det"])
         if return_diagnostics:
+            det_pyrs = {t: [f.detach() for f in pyramids[t]] for t in self.tasks}
             outputs["diagnostics"] = {
-                "decoupled_low_rank": {t: [f.detach() for f in pyramids[t]] for t in self.tasks},
+                "task_output_feats": det_pyrs,
+                "adapter_deltas": None,
+                "decoupled_low_rank": det_pyrs,
                 "haar_high_freq": None,
             }
         return outputs
@@ -392,7 +398,11 @@ class PolyhistorAdapterNet(nn.Module):
         )
         self.stage_adapters = nn.ModuleList(
             [
-                _PolyhistorStageAdapter(c_s, rank=compute_stage_rank(adapter_rank, c_s), emb_dim=emb_dim)
+                _PolyhistorStageAdapter(
+                    c_s,
+                    rank=compute_stage_rank(adapter_rank, c_s, num_tasks=max(len(self.tasks), 1)),
+                    emb_dim=emb_dim,
+                )
                 for c_s in channels
             ]
         )
@@ -450,8 +460,11 @@ class PolyhistorAdapterNet(nn.Module):
         if "det" in self.tasks:
             outputs["det"] = self.heads["det"](task_feats["det"])
         if return_diagnostics:
+            det_feats = {t: [f.detach() for f in task_feats[t]] for t in self.tasks}
             outputs["diagnostics"] = {
-                "decoupled_low_rank": {t: [f.detach() for f in task_feats[t]] for t in self.tasks},
+                "task_output_feats": det_feats,
+                "adapter_deltas": None,
+                "decoupled_low_rank": det_feats,
                 "haar_high_freq": None,
             }
         return outputs

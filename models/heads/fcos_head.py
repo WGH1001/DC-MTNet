@@ -165,6 +165,12 @@ class FCOSLiteHead(nn.Module):
         n_total = all_locs.shape[0]
         batch_size = len(gt_boxes_list)
 
+        level_ids = torch.cat(
+            [
+                torch.full((loc.shape[0],), lvl_i, device=device, dtype=torch.long)
+                for lvl_i, loc in enumerate(locations)
+            ]
+        )
         level_strides = torch.cat(
             [
                 torch.full((loc.shape[0],), float(s), device=device)
@@ -266,11 +272,23 @@ class FCOSLiteHead(nn.Module):
                             eligible[:, g_idx] = False
                             eligible[nearest, g_idx] = True
 
-            # Guarantee every GT box gets at least 1 positive location (nearest grid point to box center)
+            # Guarantee every GT box gets at least 1 positive location on its scale-matched FPN level
+            # (tiny boxes with max_half <= level_ranges[0][1] strictly fall back onto P2 stride=4)
             for g_idx in range(m):
                 if not bool(eligible[:, g_idx].any()):
-                    d2 = (xs - cx[g_idx]).pow(2) + (ys - cy[g_idx]).pow(2)
-                    nearest = int(torch.argmin(d2).item())
+                    bw = float(boxes[g_idx, 2] - boxes[g_idx, 0])
+                    bh = float(boxes[g_idx, 3] - boxes[g_idx, 1])
+                    max_half = 0.5 * max(bw, bh)
+                    target_lvl = len(self.level_ranges) - 1
+                    for lvl_i, (lo, hi) in enumerate(self.level_ranges):
+                        if max_half <= hi:
+                            target_lvl = lvl_i
+                            break
+                    lvl_indices = torch.where(level_ids == target_lvl)[0]
+                    if lvl_indices.numel() == 0:
+                        lvl_indices = torch.arange(n_total, device=device)
+                    d2_lvl = (xs[lvl_indices] - cx[g_idx]).pow(2) + (ys[lvl_indices] - cy[g_idx]).pow(2)
+                    nearest = int(lvl_indices[int(torch.argmin(d2_lvl).item())].item())
                     eligible[nearest, g_idx] = True
 
             areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])  # (M,)
@@ -283,7 +301,9 @@ class FCOSLiteHead(nn.Module):
             if bool(valid_pos.any()):
                 pos_idx = torch.where(valid_pos)[0]
                 gt_idx = matched_gt[pos_idx]
-                matched_ltrb = ltrb[pos_idx, gt_idx].clamp(min=1e-3)
+                raw_ltrb = ltrb[pos_idx, gt_idx]
+                outside_box = raw_ltrb.min(dim=-1).values <= 0.0
+                matched_ltrb = raw_ltrb.clamp(min=1e-3)
 
                 cls_targets[b, pos_idx] = labels[gt_idx]
                 reg_targets[b, pos_idx] = matched_ltrb
@@ -293,7 +313,9 @@ class FCOSLiteHead(nn.Module):
                 lr_max = torch.maximum(matched_ltrb[:, 0], matched_ltrb[:, 2])
                 tb_min = torch.minimum(matched_ltrb[:, 1], matched_ltrb[:, 3])
                 tb_max = torch.maximum(matched_ltrb[:, 1], matched_ltrb[:, 3])
-                ctr_targets[b, pos_idx] = torch.sqrt((lr_min / lr_max) * (tb_min / tb_max))
+                ctr_val = torch.sqrt((lr_min / lr_max) * (tb_min / tb_max))
+                # Floor out-of-box fallback ctr_target at 0.25 so tiny-box CIoU weight is never crushed to 0
+                ctr_targets[b, pos_idx] = torch.where(outside_box, ctr_val.clamp(min=0.25), ctr_val)
 
         return {
             "cls_targets": cls_targets,

@@ -11,7 +11,8 @@ model:
     use_haar: true
     use_strip: true
     use_gcti: true
-    orth_weight: 0.05                # W_up column subspace orthogonality (zero backbone grad)
+    orth_weight: 0.05                # Inter+intra W_up column subspace orthogonality (zero backbone grad)
+    init_scale: 0.05
   heads:
     cls:
       hidden_dim: 256

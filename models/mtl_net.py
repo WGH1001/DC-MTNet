@@ -37,6 +37,7 @@ class DCMTNet(nn.Module):
         use_strip: bool = True,
         use_gcti: bool = True,
         orth_weight: float = 0.05,
+        adapter_init_scale: float = 0.05,
         cls_hidden_dim: int = 256,
         cls_dropout: float = 0.2,
         seg_fpn_dim: int = 128,
@@ -68,6 +69,7 @@ class DCMTNet(nn.Module):
             use_strip=use_strip,
             use_gcti=use_gcti,
             orth_weight=orth_weight,
+            init_scale=adapter_init_scale,
         )
 
         self.heads = nn.ModuleDict()
@@ -178,6 +180,7 @@ def build_model(cfg: Dict[str, Any]) -> DCMTNet:
         use_strip=bool(adapter_cfg.get("use_strip", True)),
         use_gcti=bool(adapter_cfg.get("use_gcti", True)),
         orth_weight=float(adapter_cfg.get("orth_weight", 0.05)),
+        adapter_init_scale=float(adapter_cfg.get("init_scale", 0.05)),
         cls_hidden_dim=int(cls_cfg.get("hidden_dim", 256)),
         cls_dropout=float(cls_cfg.get("dropout", 0.2)),
         seg_fpn_dim=int(seg_cfg.get("fpn_dim", 128)),

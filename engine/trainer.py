@@ -289,13 +289,18 @@ class Trainer:
                 outputs = self.model(batch["images"], return_diagnostics=False)
                 raw_losses, loss_logs = self.loss_bundle(outputs, batch, self.model)
 
+            # RPW initial positive-batch loss scale anchoring
+            self.weighter.observe_step(raw_losses, loss_logs)
+
             # GradNorm baseline updates task weights wrt shared Stage 4 before main backward
             if isinstance(self.weighter, GradNormWeighter) and is_step_boundary:
                 stage_params = self.model.get_backbone_stage_params(trainable_only=True)
+                has_det_pos = ("det" not in self.tasks) or (float(loss_logs.get("det_num_pos", 0.0)) > 0.0)
                 self.weighter.update_weights(
                     raw_losses,
                     stage_params.get(STAGE_NAMES[-1], []),
                     scaler=self.scaler,
+                    has_det_pos=has_det_pos,
                 )
 
             weighted_losses, weight_logs = self.weighter.compute_weighted_losses(raw_losses)
@@ -418,7 +423,7 @@ class Trainer:
         if test_loader is not None:
             best_ckpt = self.output_dir / "best.pth"
             if best_ckpt.is_file():
-                ckpt = torch.load(best_ckpt, map_location=self.device, weights_only=False)
+                ckpt = torch.load(best_ckpt, map_location="cpu", weights_only=False)
                 self.model.load_state_dict(ckpt["model_state_dict"])
             test_metrics = self.evaluator.evaluate(
                 self.model,
@@ -426,7 +431,13 @@ class Trainer:
                 device=self.device,
                 use_amp=self.use_amp,
                 amp_dtype=self.amp_dtype,
+                collect_per_sample=True,
+                keep_vis_arrays=False,
             )
+            per_sample = test_metrics.pop("per_sample", None)
+            if per_sample is not None:
+                with (self.output_dir / "per_sample_eval.json").open("w", encoding="utf-8") as f:
+                    json.dump(per_sample, f, indent=2, ensure_ascii=False)
 
         det_backend = (
             (test_metrics or {}).get("det_eval_backend")

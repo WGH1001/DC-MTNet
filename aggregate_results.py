@@ -19,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from metrics.mtl_summary import (
     compute_delta_m,
+    compute_sample_level_significance,
     extract_primary_task_scores,
     paired_significance_test,
     summarize_multiseed,
@@ -313,19 +314,65 @@ def _aggregate_e6_efficiency(
     return profiles, csv_path, md_path
 
 
+def _load_merged_per_sample(
+    per_sample_by_seed: Dict[int, Path],
+    seeds: Sequence[int],
+) -> List[Dict[str, Any]]:
+    """Load & merge per_sample_eval.json across matched seeds without pseudo-replication.
+
+    Continuous sample_fg_dice is averaged across matched seeds per sample_id; binary cls_correct
+    uses the canonical first matched seed so sample count N equals the true test split size.
+    """
+    valid_seeds = [s for s in sorted(seeds) if s in per_sample_by_seed and per_sample_by_seed[s].is_file()]
+    if not valid_seeds:
+        return []
+
+    by_seed: Dict[int, Dict[str, Dict[str, Any]]] = {}
+    for s in valid_seeds:
+        try:
+            raw = json.loads(per_sample_by_seed[s].read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(raw, list):
+            by_seed[s] = {str(r["sample_id"]): r for r in raw if isinstance(r, dict) and "sample_id" in r}
+
+    loaded_seeds = sorted(by_seed.keys())
+    if not loaded_seeds:
+        return []
+
+    common_ids = sorted(set.intersection(*(set(by_seed[s].keys()) for s in loaded_seeds)))
+    canon_seed = loaded_seeds[0]
+    merged: List[Dict[str, Any]] = []
+    for sid in common_ids:
+        dice_vals = [
+            float(by_seed[s][sid]["sample_fg_dice"])
+            for s in loaded_seeds
+            if isinstance(by_seed[s][sid].get("sample_fg_dice"), (int, float))
+            and math.isfinite(float(by_seed[s][sid]["sample_fg_dice"]))
+        ]
+        merged.append(
+            {
+                "sample_id": sid,
+                "sample_fg_dice": (sum(dice_vals) / float(len(dice_vals))) if dice_vals else None,
+                "cls_correct": by_seed[canon_seed][sid].get("cls_correct"),
+            }
+        )
+    return merged
+
+
 def aggregate_outputs(
     outputs_dir: Path,
     save_dir: Path,
     seeds_filter: Optional[Sequence[int]] = (42, 3407, 2026),
     reference_method: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Scan test_summary.json files under outputs_dir and export JSON, CSV, Markdown, and LaTeX tables."""
+    """Scan test_summary.json / seg_postproc_summary.json files and export JSON, CSV, MD, LaTeX & E4/E6 tables."""
     out_root = Path(outputs_dir).resolve()
     save_root = Path(save_dir).resolve()
     save_root.mkdir(parents=True, exist_ok=True)
 
     seed_set = set(int(s) for s in seeds_filter) if seeds_filter is not None else None
-    summary_files = sorted(out_root.rglob("test_summary.json"))
+    summary_files = sorted(out_root.rglob("test_summary.json")) + sorted(out_root.rglob("seg_postproc_summary.json"))
 
     # Group by (dataset, backbone, experiment_name, tasks_key)
     groups: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
@@ -340,22 +387,26 @@ def aggregate_outputs(
         if seed_set is not None and seed not in seed_set:
             continue
 
+        is_postproc = sf.name == "seg_postproc_summary.json"
         dataset = str(payload.get("dataset", "unknown"))
         backbone = str(payload.get("backbone", "unknown"))
         exp_name = str(payload.get("experiment_name", sf.parent.parent.name))
         tasks = [str(t) for t in payload.get("tasks", [])]
         tasks_key = "+".join(tasks)
 
+        ps_candidate = sf.parent / ("seg_postproc_per_sample.json" if is_postproc else "per_sample_eval.json")
+
         rec = {
             "path": str(sf),
+            "per_sample_path": ps_candidate if ps_candidate.is_file() else None,
             "seed": seed,
             "dataset": dataset,
             "backbone": backbone,
             "experiment_name": exp_name,
-            "model_name": str(payload.get("model_name", "dc_mtnet")),
-            "adapter_type": str(payload.get("adapter_type", "foda")),
-            "weighting_method": str(payload.get("weighting_method", "udw")),
-            "rectifier_method": str(payload.get("rectifier_method", "lcgr")),
+            "model_name": "stl_seg_postproc" if is_postproc else str(payload.get("model_name", "dc_mtnet")),
+            "adapter_type": "none" if is_postproc else str(payload.get("adapter_type", "foda")),
+            "weighting_method": "none" if is_postproc else str(payload.get("weighting_method", "rpw")),
+            "rectifier_method": "none" if is_postproc else str(payload.get("rectifier_method", "lcgr")),
             "tasks": tasks,
             "tasks_key": tasks_key,
             "det_eval_backend": payload.get("det_eval_backend"),
@@ -374,6 +425,7 @@ def aggregate_outputs(
         agg = summarize_multiseed([r["metrics"] for r in runs])
         tasks = runs[0]["tasks"]
         backends = sorted({str(r["det_eval_backend"]) for r in runs if r["det_eval_backend"] is not None})
+        per_sample_paths = {r["seed"]: r["per_sample_path"] for r in runs if r["per_sample_path"] is not None}
 
         entry = {
             "dataset": dataset,
@@ -390,8 +442,10 @@ def aggregate_outputs(
             "det_eval_backends": backends,
             "aggregated": agg,
             "per_seed_composite": {r["seed"]: float(r["metrics"]["composite_score"]) for r in runs},
+            "_per_sample_paths": per_sample_paths,
             "delta_m_pct": None,
             "significance_vs_ref": None,
+            "sample_significance_vs_ref": None,
         }
         group_entries.append(entry)
 
@@ -464,27 +518,54 @@ def aggregate_outputs(
 
         if ref_entry is not None:
             ref_seeds = ref_entry["per_seed_composite"]
+            ref_ps_paths = ref_entry["_per_sample_paths"]
             ref_tasks_key = ref_entry["tasks_key"]
             ref_is_fewshot = _is_fewshot_experiment(ref_entry["experiment_name"])
             for e in entries:
                 if e is ref_entry:
                     e["significance_vs_ref"] = {"is_reference": True}
+                    e["sample_significance_vs_ref"] = {"is_reference": True}
                     continue
                 # Restrict paired significance testing strictly to matched task subsets and full-data runs
                 if e["tasks_key"] != ref_tasks_key or ref_is_fewshot or _is_fewshot_experiment(e["experiment_name"]):
                     continue
                 common_seeds = sorted(set(ref_seeds.keys()) & set(e["per_seed_composite"].keys()))
+                # Seed-level paired t-test only (3-seed Wilcoxon is statistically invalid and deprecated)
                 if len(common_seeds) >= 2:
                     vals_ref = [ref_seeds[s] for s in common_seeds]
                     vals_other = [e["per_seed_composite"][s] for s in common_seeds]
-                    sig = paired_significance_test(vals_ref, vals_other)
-                    sig["sig_ttest_dir"] = _format_directional_sig(sig.get("sig_ttest", ""), float(sig["mean_diff"]))
-                    sig["sig_wilcoxon_dir"] = _format_directional_sig(
-                        sig.get("sig_wilcoxon", ""), float(sig["mean_diff"])
-                    )
-                    sig["reference_experiment"] = ref_entry["experiment_name"]
-                    sig["matched_seeds"] = common_seeds
-                    e["significance_vs_ref"] = sig
+                    sig_raw = paired_significance_test(vals_ref, vals_other)
+                    e["significance_vs_ref"] = {
+                        "n": sig_raw["n"],
+                        "mean_a": sig_raw["mean_a"],
+                        "mean_b": sig_raw["mean_b"],
+                        "mean_diff": sig_raw["mean_diff"],
+                        "t_stat": sig_raw["t_stat"],
+                        "p_ttest": sig_raw["p_ttest"],
+                        "sig_ttest": sig_raw["sig_ttest"],
+                        "sig_ttest_dir": _format_directional_sig(
+                            sig_raw.get("sig_ttest", ""), float(sig_raw["mean_diff"])
+                        ),
+                        "reference_experiment": ref_entry["experiment_name"],
+                        "matched_seeds": common_seeds,
+                    }
+
+                # Sample-level paired Wilcoxon (fg-Dice), McNemar (cls), and 1,000x Bootstrap 95% CI
+                ps_common_seeds = sorted(set(ref_ps_paths.keys()) & set(e["_per_sample_paths"].keys()))
+                if ps_common_seeds:
+                    ref_merged = _load_merged_per_sample(ref_ps_paths, ps_common_seeds)
+                    oth_merged = _load_merged_per_sample(e["_per_sample_paths"], ps_common_seeds)
+                    if len(ref_merged) >= 2 and len(oth_merged) >= 2:
+                        s_sig = compute_sample_level_significance(
+                            ref_merged, oth_merged, n_bootstrap=1000, seed=42
+                        )
+                        s_sig["reference_experiment"] = ref_entry["experiment_name"]
+                        s_sig["matched_seeds"] = ps_common_seeds
+                        e["sample_significance_vs_ref"] = s_sig
+
+    # Strip internal path objects before JSON serialization
+    for e in group_entries:
+        e.pop("_per_sample_paths", None)
 
     # Aggregate E4 (Industrial-C) and E6 (Efficiency Profiling) artifacts
     e4_entries, e4_csv_path, e4_md_path = _aggregate_e4_industrial_c(out_root, save_root, seed_set)
@@ -505,7 +586,7 @@ def aggregate_outputs(
             ensure_ascii=False,
         )
 
-    # 2. Save flat CSV
+    # 2. Save flat CSV (multi-seed Mean +- Std + sample-level Wilcoxon / McNemar / Bootstrap 95% CI)
     csv_path = save_root / "aggregated_summary.csv"
     csv_headers = [
         "dataset",
@@ -517,8 +598,13 @@ def aggregate_outputs(
         *[label for _, label in REPORT_FIELDS],
         "Delta_m (%)",
         "p_ttest_vs_ref",
-        "p_wilcoxon_vs_ref",
         "sig",
+        "sample_n",
+        "dice_diff_95ci",
+        "p_wilcoxon_dice",
+        "sig_wilcoxon_dice",
+        "p_mcnemar_cls",
+        "sig_mcnemar_cls",
     ]
     with csv_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
@@ -526,6 +612,9 @@ def aggregate_outputs(
         for e in group_entries:
             agg = e["aggregated"]
             sig = e.get("significance_vs_ref") or {}
+            s_sig = e.get("sample_significance_vs_ref") or {}
+            s_dice = s_sig.get("seg_fg_dice") or {}
+            s_cls = s_sig.get("cls_correct") or {}
             row = [
                 e["dataset"],
                 e["backbone"],
@@ -538,9 +627,18 @@ def aggregate_outputs(
                 row.append(agg[key]["formatted"] if key in agg else "-")
             row.append(f"{e['delta_m_pct']:+.2f}" if e["delta_m_pct"] is not None else "-")
             row.append(f"{sig['p_ttest']:.4f}" if "p_ttest" in sig else "-")
-            p_w = sig.get("p_wilcoxon")
-            row.append(f"{p_w:.4f}" if isinstance(p_w, float) and math.isfinite(p_w) else "-")
             row.append(sig.get("sig_ttest_dir", sig.get("sig_ttest", "")) if not sig.get("is_reference") else "REF")
+            if s_sig.get("is_reference"):
+                row.extend(["REF", "REF", "REF", "REF", "REF", "REF"])
+            else:
+                row.append(str(s_sig["n_matched_samples"]) if "n_matched_samples" in s_sig else "-")
+                row.append(
+                    s_dice["bootstrap_95ci"]["formatted"] if "bootstrap_95ci" in s_dice else "-"
+                )
+                row.append(f"{s_dice['p_wilcoxon']:.4g}" if "p_wilcoxon" in s_dice else "-")
+                row.append(s_dice.get("sig_dir", ""))
+                row.append(f"{s_cls['p_mcnemar']:.4g}" if "p_mcnemar" in s_cls else "-")
+                row.append(s_cls.get("sig_dir", ""))
             writer.writerow(row)
 
     # 3. Save Markdown table
@@ -557,7 +655,9 @@ def aggregate_outputs(
         "Det mAP@50",
         "Composite",
         "Delta_m (%)",
-        "Sig",
+        "Dice 95% CI",
+        "Wilcoxon(Dice)",
+        "McNemar(Cls)",
     ]
     md_lines = [
         "# DC-MTNet Multi-Seed Experimental Summary",
@@ -567,9 +667,24 @@ def aggregate_outputs(
     ]
     for e in group_entries:
         agg = e["aggregated"]
-        sig = e.get("significance_vs_ref") or {}
-        sig_str = "REF" if sig.get("is_reference") else sig.get("sig_ttest_dir", sig.get("sig_ttest", ""))
+        s_sig = e.get("sample_significance_vs_ref") or {}
+        s_dice = s_sig.get("seg_fg_dice") or {}
+        s_cls = s_sig.get("cls_correct") or {}
         dm_str = f"{e['delta_m_pct']:+.2f}%" if e["delta_m_pct"] is not None else "-"
+        if s_sig.get("is_reference"):
+            ci_str, wil_str, mcn_str = "REF", "REF", "REF"
+        else:
+            ci_str = s_dice["bootstrap_95ci"]["formatted"] if "bootstrap_95ci" in s_dice else "-"
+            wil_str = (
+                f"{s_dice['p_wilcoxon']:.4g} {s_dice.get('sig_dir', '')}".strip()
+                if "p_wilcoxon" in s_dice
+                else "-"
+            )
+            mcn_str = (
+                f"{s_cls['p_mcnemar']:.4g} {s_cls.get('sig_dir', '')}".strip()
+                if "p_mcnemar" in s_cls
+                else "-"
+            )
         vals = [
             e["dataset"],
             e["backbone"],
@@ -582,7 +697,9 @@ def aggregate_outputs(
             agg["det.mAP50"]["formatted"] if "det.mAP50" in agg else "-",
             agg["composite_score"]["formatted"] if "composite_score" in agg else "-",
             dm_str,
-            sig_str,
+            ci_str,
+            wil_str,
+            mcn_str,
         ]
         md_lines.append("| " + " | ".join(vals) + " |")
     md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")

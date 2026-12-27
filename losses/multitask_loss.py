@@ -22,6 +22,7 @@ class MultiTaskLossBundle(nn.Module):
         cls_mode: str = "multilabel",
         num_seg_classes: int = 4,
         cls_label_smoothing: float = 0.05,
+        cls_binary_label_smoothing: float = 0.02,
         cls_pos_weight: Any = None,
         seg_focal_gamma: float = 2.0,
         seg_focal_weight: float = 1.0,
@@ -39,6 +40,7 @@ class MultiTaskLossBundle(nn.Module):
             ClassificationLoss(
                 cls_mode=cls_mode,
                 label_smoothing=cls_label_smoothing,
+                binary_label_smoothing=cls_binary_label_smoothing,
                 pos_weight=cls_pos_weight,
             )
             if "cls" in self.tasks
@@ -119,6 +121,7 @@ def build_loss_bundle(cfg: Dict[str, Any], tasks: Sequence[str]) -> MultiTaskLos
         cls_mode=data_cfg.get("cls_mode", "multilabel"),
         num_seg_classes=int(data_cfg.get("num_seg_classes", 4)),
         cls_label_smoothing=float(cls_cfg.get("label_smoothing", 0.05)),
+        cls_binary_label_smoothing=float(cls_cfg.get("binary_label_smoothing", 0.02)),
         cls_pos_weight=cls_cfg.get("pos_weight", data_cfg.get("cls_pos_weight", None)),
         seg_focal_gamma=float(seg_cfg.get("focal_gamma", 2.0)),
         seg_focal_weight=float(seg_cfg.get("focal_weight", 1.0)),

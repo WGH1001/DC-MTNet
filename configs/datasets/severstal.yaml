@@ -11,6 +11,7 @@ data:
   class_names: ["class_1", "class_2", "class_3", "class_4"]
   native_size: [256, 1600]            # [H, W]
   input_size: [256, 1024]             # [H, W] preserving wide aspect ratio
+  cls_pos_weight: [3.6, 7.0, 1.2, 3.8]  # sqrt(N_neg / N_pos) balancing severe Class-2 (1:50) scarcity
   split_ratios: [0.70, 0.15, 0.15]    # Multi-label combo stratified (rare combos folded cleanly)
   morph_box:
     close_kernel: 5

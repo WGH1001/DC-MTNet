@@ -175,3 +175,203 @@ def paired_significance_test(
         "p_wilcoxon": p_wilcoxon,
         "sig_wilcoxon": _sig_stars(p_wilcoxon),
     }
+
+
+def _directional_stars(stars: str, diff: float) -> str:
+    if not stars:
+        return ""
+    sign = "+" if diff > 0 else ("-" if diff < 0 else "")
+    return f"{sign}{stars}"
+
+
+def paired_sample_wilcoxon(
+    vals_a: Sequence[float],
+    vals_b: Sequence[float],
+) -> Dict[str, Any]:
+    """Paired two-sided Wilcoxon signed-rank test on per-sample continuous scores (e.g., fg-Dice)."""
+    a = np.asarray(vals_a, dtype=np.float64)
+    b = np.asarray(vals_b, dtype=np.float64)
+    if a.shape != b.shape or a.ndim != 1 or a.size < 2:
+        raise ValueError("vals_a and vals_b must be 1D sequences of identical length >= 2.")
+
+    diffs = a - b
+    mean_diff = float(diffs.mean())
+    if np.allclose(diffs, 0.0):
+        return {
+            "n": int(a.size),
+            "mean_a": float(a.mean()),
+            "mean_b": float(b.mean()),
+            "mean_diff": 0.0,
+            "w_stat": 0.0,
+            "p_wilcoxon": 1.0,
+            "sig": "",
+            "sig_dir": "",
+        }
+
+    try:
+        w_res = stats.wilcoxon(a, b, zero_method="wilcox", alternative="two-sided")
+        w_stat = float(w_res.statistic)
+        p_val = float(w_res.pvalue)
+    except ValueError:
+        w_stat = float("nan")
+        p_val = 1.0
+
+    stars = _sig_stars(p_val)
+    return {
+        "n": int(a.size),
+        "mean_a": float(a.mean()),
+        "mean_b": float(b.mean()),
+        "mean_diff": mean_diff,
+        "w_stat": w_stat,
+        "p_wilcoxon": p_val,
+        "sig": stars,
+        "sig_dir": _directional_stars(stars, mean_diff),
+    }
+
+
+def mcnemar_test(
+    correct_a: Sequence[bool],
+    correct_b: Sequence[bool],
+) -> Dict[str, Any]:
+    """Paired McNemar test on per-sample classification correctness (exact binomial for <25 discordants)."""
+    a = np.asarray(correct_a, dtype=bool)
+    b = np.asarray(correct_b, dtype=bool)
+    if a.shape != b.shape or a.ndim != 1 or a.size < 1:
+        raise ValueError("correct_a and correct_b must be 1D boolean sequences of identical length >= 1.")
+
+    n10 = int(np.sum(a & ~b))  # A right, B wrong
+    n01 = int(np.sum(~a & b))  # A wrong, B right
+    n_disc = n10 + n01
+    acc_a = float(a.mean())
+    acc_b = float(b.mean())
+    acc_diff = acc_a - acc_b
+
+    if n_disc == 0:
+        p_val = 1.0
+        method = "exact_binomial"
+    elif n_disc < 25:
+        p_val = float(stats.binomtest(min(n10, n01), n=n_disc, p=0.5, alternative="two-sided").pvalue)
+        method = "exact_binomial"
+    else:
+        chi2_stat = ((abs(n10 - n01) - 1.0) ** 2) / float(n_disc)
+        p_val = float(stats.chi2.sf(chi2_stat, df=1))
+        method = "chi2_cc"
+
+    stars = _sig_stars(p_val)
+    return {
+        "n": int(a.size),
+        "acc_a": acc_a,
+        "acc_b": acc_b,
+        "acc_diff": acc_diff,
+        "n10": n10,
+        "n01": n01,
+        "p_mcnemar": p_val,
+        "sig": stars,
+        "sig_dir": _directional_stars(stars, float(n10 - n01)),
+        "method": method,
+    }
+
+
+def bootstrap_paired_ci(
+    vals_a: Sequence[float],
+    vals_b: Sequence[float],
+    n_resamples: int = 1000,
+    ci: float = 0.95,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Paired non-parametric bootstrap confidence interval for mean(vals_a - vals_b)."""
+    a = np.asarray(vals_a, dtype=np.float64)
+    b = np.asarray(vals_b, dtype=np.float64)
+    if a.shape != b.shape or a.ndim != 1 or a.size < 2:
+        raise ValueError("vals_a and vals_b must be 1D sequences of identical length >= 2.")
+
+    diffs = a - b
+    n = int(diffs.size)
+    rng = np.random.default_rng(int(seed))
+    idx = rng.integers(0, n, size=(int(n_resamples), n))
+    boot_means = diffs[idx].mean(axis=1)
+
+    alpha = 0.5 * (1.0 - float(ci))
+    ci_low = float(np.quantile(boot_means, alpha))
+    ci_high = float(np.quantile(boot_means, 1.0 - alpha))
+    mean_diff = float(diffs.mean())
+    significant = bool(ci_low > 0.0 or ci_high < 0.0)
+    return {
+        "n": n,
+        "mean_diff": mean_diff,
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+        "ci_level": float(ci),
+        "n_resamples": int(n_resamples),
+        "significant": significant,
+        "formatted": f"{mean_diff:+.4f} [{ci_low:+.4f}, {ci_high:+.4f}]",
+    }
+
+
+def compute_sample_level_significance(
+    ref_records: Sequence[Dict[str, Any]],
+    other_records: Sequence[Dict[str, Any]],
+    n_bootstrap: int = 1000,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Align per-sample evaluation records by sample_id and run Wilcoxon (fg-Dice), McNemar (Cls) & Bootstrap CI."""
+    ref_map = {str(r["sample_id"]): r for r in ref_records if "sample_id" in r}
+    oth_map = {str(r["sample_id"]): r for r in other_records if "sample_id" in r}
+    common_ids = sorted(set(ref_map.keys()) & set(oth_map.keys()))
+
+    out: Dict[str, Any] = {
+        "n_matched_samples": len(common_ids),
+        "seg_fg_dice": None,
+        "cls_correct": None,
+    }
+    if len(common_ids) < 2:
+        return out
+
+    # 1) Segmentation per-image fg-Dice: paired Wilcoxon + Bootstrap 95% CI
+    dice_ref: List[float] = []
+    dice_oth: List[float] = []
+    for sid in common_ids:
+        v_r = ref_map[sid].get("sample_fg_dice")
+        v_o = oth_map[sid].get("sample_fg_dice")
+        if (
+            isinstance(v_r, (int, float))
+            and isinstance(v_o, (int, float))
+            and math.isfinite(float(v_r))
+            and math.isfinite(float(v_o))
+        ):
+            dice_ref.append(float(v_r))
+            dice_oth.append(float(v_o))
+
+    if len(dice_ref) >= 2:
+        wil = paired_sample_wilcoxon(dice_ref, dice_oth)
+        boot = bootstrap_paired_ci(dice_ref, dice_oth, n_resamples=n_bootstrap, ci=0.95, seed=seed)
+        out["seg_fg_dice"] = {
+            **wil,
+            "bootstrap_95ci": boot,
+        }
+
+    # 2) Classification per-image correctness: McNemar + Bootstrap 95% CI
+    cls_ref: List[bool] = []
+    cls_oth: List[bool] = []
+    for sid in common_ids:
+        c_r = ref_map[sid].get("cls_correct")
+        c_o = oth_map[sid].get("cls_correct")
+        if c_r is not None and c_o is not None:
+            cls_ref.append(bool(c_r))
+            cls_oth.append(bool(c_o))
+
+    if len(cls_ref) >= 2:
+        mcn = mcnemar_test(cls_ref, cls_oth)
+        boot_cls = bootstrap_paired_ci(
+            [1.0 if x else 0.0 for x in cls_ref],
+            [1.0 if x else 0.0 for x in cls_oth],
+            n_resamples=n_bootstrap,
+            ci=0.95,
+            seed=seed,
+        )
+        out["cls_correct"] = {
+            **mcn,
+            "bootstrap_95ci": boot_cls,
+        }
+
+    return out

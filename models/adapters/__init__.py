@@ -4,6 +4,8 @@
 from models.adapters.foda import (
     DEFAULT_STRIP_KERNELS,
     FODAAdapter,
+    FODADetAdapter,
+    FODASegAdapter,
     LowRankGCTI,
     MultiTaskAdapterBank,
     SemanticAwareAdapter,
@@ -17,6 +19,8 @@ __all__ = [
     "HaarDWT2D",
     "HaarIDWT2D",
     "SemanticAwareAdapter",
+    "FODASegAdapter",
+    "FODADetAdapter",
     "FODAAdapter",
     "LowRankGCTI",
     "MultiTaskAdapterBank",

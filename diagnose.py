@@ -193,6 +193,7 @@ def run_diagnose(args: argparse.Namespace) -> Dict[str, Any]:
     )
     loader = loaders[args.split]
     use_amp = bool(cfg.get("train", {}).get("amp", True)) and device.type == "cuda"
+    amp_dtype = torch.bfloat16 if str(cfg.get("train", {}).get("amp_dtype", "fp16")).lower() == "bf16" else torch.float16
 
     manifest: Dict[str, Any] = {"output_dir": str(out_dir), "artifacts": {}}
 
@@ -229,6 +230,7 @@ def run_diagnose(args: argparse.Namespace) -> Dict[str, Any]:
         save_dir=out_dir / "cka",
         max_batches=cka_batches,
         use_amp=use_amp,
+        amp_dtype=amp_dtype,
     )
     manifest["artifacts"]["cka_summary"] = cka_res["json_path"]
     manifest["artifacts"]["cka_figure"] = cka_res["figure_path"]
@@ -241,6 +243,7 @@ def run_diagnose(args: argparse.Namespace) -> Dict[str, Any]:
             save_dir=out_dir / "cka_baseline",
             max_batches=cka_batches,
             use_amp=use_amp,
+            amp_dtype=amp_dtype,
         )
         manifest["artifacts"]["cka_baseline_summary"] = base_cka["json_path"]
         manifest["artifacts"]["cka_baseline_figure"] = base_cka["figure_path"]

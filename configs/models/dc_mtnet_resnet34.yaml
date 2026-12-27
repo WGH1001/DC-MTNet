@@ -12,6 +12,7 @@ model:
     use_strip: true
     use_gcti: true
     orth_weight: 0.05
+    init_scale: 0.05
   heads:
     cls:
       hidden_dim: 256

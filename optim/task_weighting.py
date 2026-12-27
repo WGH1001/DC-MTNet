@@ -27,6 +27,13 @@ class BaseTaskWeighter(nn.Module):
     def on_epoch_end(self, epoch_mean_losses: Dict[str, float]) -> None:
         """Hook called at the end of each training epoch with mean raw task losses."""
 
+    def observe_step(
+        self,
+        raw_losses: Dict[str, torch.Tensor],
+        loss_logs: Optional[Dict[str, float]] = None,
+    ) -> None:
+        """Optional per-step hook for positive-batch scale anchoring."""
+
     def get_weight_logs(self) -> Dict[str, float]:
         return {}
 
@@ -159,6 +166,194 @@ class DynamicWeightAverage(BaseTaskWeighter):
         return {f"w_{t}": float(self.task_weights[idx].item()) for idx, t in enumerate(self.tasks)}
 
 
+def _normalize_clamped_weights(
+    raw_weights: Sequence[float],
+    min_weight: float = 0.25,
+    max_weight: float = 2.0,
+) -> List[float]:
+    """Normalize positive task weights to sum to K while strictly respecting [min_weight, max_weight]."""
+    k = len(raw_weights)
+    if k == 0:
+        return []
+    if k == 1:
+        return [1.0]
+
+    target_sum = float(k)
+    lo = min(float(min_weight), 1.0)
+    hi = max(float(max_weight), 1.0)
+    vals = [max(float(w), 1e-12) for w in raw_weights]
+    total = sum(vals)
+    weights = [target_sum * (v / total) for v in vals] if total > 0.0 else [1.0] * k
+
+    # Exact bounded-simplex projection via iterative active-set redistribution
+    fixed: Dict[int, float] = {}
+    for _ in range(k + 1):
+        free_idx = [i for i in range(k) if i not in fixed]
+        if not free_idx:
+            break
+        rem_sum = target_sum - sum(fixed.values())
+        free_total = sum(weights[i] for i in free_idx)
+        if free_total <= 1e-12:
+            scaled = {i: rem_sum / float(len(free_idx)) for i in free_idx}
+        else:
+            scaled = {i: rem_sum * (weights[i] / free_total) for i in free_idx}
+
+        newly_fixed = False
+        for i, val in scaled.items():
+            if val < lo - 1e-9:
+                fixed[i] = lo
+                newly_fixed = True
+            elif val > hi + 1e-9:
+                fixed[i] = hi
+                newly_fixed = True
+        if not newly_fixed:
+            for i, val in scaled.items():
+                weights[i] = val
+            break
+        for i, val in fixed.items():
+            weights[i] = val
+
+    return [min(hi, max(lo, float(w))) for w in weights]
+
+
+class RelativeProgressWeighter(BaseTaskWeighter):
+    """Phase 5 Innovation 2: Relative Progress Weighting (RPW).
+
+    Replaces Kendall-based UDW (which inversely amplifies low-loss/overfitting tasks via exp(-s_t) = 1/L_t):
+      1. Locks each task's initial scale anchor L_t^(0) as the mean over its first `anchor_steps`
+         valid positive-foreground steps (ignoring all-negative batches when `det` is active).
+      2. Keeps equal weights (1.0) while anchoring is in progress.
+      3. After anchoring, tracks normalized residual loss EMA:
+             d_t(e) = EMA(L_t(e-1) / L_t^(0))
+         and sets w_t(e) proportional to (d_t(e) + eps)^gamma, clamped to [min_weight, max_weight]
+         and re-normalized so sum_t w_t(e) = K.
+    Saturated/overfitting tasks (small d_t) naturally receive lower weight while slower/harder tasks
+    retain higher focus.
+    """
+
+    method_name = "rpw"
+
+    def __init__(
+        self,
+        tasks: Sequence[str],
+        anchor_steps: int = 8,
+        gamma: float = 1.0,
+        ema_alpha: float = 0.7,
+        min_weight: float = 0.25,
+        max_weight: float = 2.0,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__(tasks)
+        self.anchor_steps = max(1, int(anchor_steps))
+        self.gamma = float(gamma)
+        self.ema_alpha = float(ema_alpha)
+        self.min_weight = float(min_weight)
+        self.max_weight = float(max_weight)
+        self.eps = float(eps)
+
+        self.register_buffer("task_weights", torch.ones(len(self.tasks), dtype=torch.float32))
+        self.init_losses: Dict[str, float] = {}
+        self.anchor_sums: Dict[str, float] = {t: 0.0 for t in self.tasks}
+        self.anchor_counts: Dict[str, int] = {t: 0 for t in self.tasks}
+        self.ema_losses: Dict[str, float] = {}
+
+    @property
+    def betas(self) -> torch.Tensor:
+        """Backward-compatible alias exposing current dynamic task weights."""
+        return self.task_weights
+
+    @property
+    def is_anchored(self) -> bool:
+        return all(t in self.init_losses for t in self.tasks)
+
+    def get_extra_state(self) -> Dict[str, Any]:
+        return {
+            "init_losses": {k: float(v) for k, v in self.init_losses.items()},
+            "anchor_sums": {k: float(v) for k, v in self.anchor_sums.items()},
+            "anchor_counts": {k: int(v) for k, v in self.anchor_counts.items()},
+            "ema_losses": {k: float(v) for k, v in self.ema_losses.items()},
+        }
+
+    def set_extra_state(self, state: Dict[str, Any]) -> None:
+        if not isinstance(state, dict):
+            return
+        self.init_losses = {k: float(v) for k, v in (state.get("init_losses") or {}).items()}
+        raw_sums = state.get("anchor_sums") or {}
+        raw_cnts = state.get("anchor_counts") or {}
+        self.anchor_sums = {t: float(raw_sums.get(t, 0.0)) for t in self.tasks}
+        self.anchor_counts = {t: int(raw_cnts.get(t, 0)) for t in self.tasks}
+        self.ema_losses = {k: float(v) for k, v in (state.get("ema_losses") or {}).items()}
+
+    def observe_step(
+        self,
+        raw_losses: Dict[str, torch.Tensor],
+        loss_logs: Optional[Dict[str, float]] = None,
+    ) -> None:
+        """Accumulate valid positive-batch steps to lock initial per-task loss scale anchors."""
+        if self.is_anchored:
+            return
+        if "det" in self.tasks and loss_logs is not None and "det_num_pos" in loss_logs:
+            if float(loss_logs["det_num_pos"]) <= 0.0:
+                return
+
+        for t in self.tasks:
+            if t in self.init_losses or t not in raw_losses:
+                continue
+            val = float(raw_losses[t].detach().item())
+            if not math.isfinite(val) or val <= 0.0:
+                continue
+            self.anchor_sums[t] = self.anchor_sums.get(t, 0.0) + val
+            self.anchor_counts[t] = self.anchor_counts.get(t, 0) + 1
+            if self.anchor_counts[t] >= self.anchor_steps:
+                self.init_losses[t] = max(self.anchor_sums[t] / float(self.anchor_counts[t]), self.eps)
+
+    def on_epoch_end(self, epoch_mean_losses: Dict[str, float]) -> None:
+        if len(self.tasks) < 2 or not self.is_anchored:
+            self.task_weights.fill_(1.0)
+            return
+
+        for t in self.tasks:
+            if t not in epoch_mean_losses:
+                continue
+            val = float(epoch_mean_losses[t])
+            if not math.isfinite(val):
+                continue
+            norm_res = max(val, 0.0) / max(self.init_losses[t], self.eps)
+            if t not in self.ema_losses:
+                self.ema_losses[t] = norm_res
+            else:
+                self.ema_losses[t] = self.ema_alpha * norm_res + (1.0 - self.ema_alpha) * self.ema_losses[t]
+
+        if any(t not in self.ema_losses for t in self.tasks):
+            self.task_weights.fill_(1.0)
+            return
+
+        raw_w = [(max(self.ema_losses[t], 0.0) + self.eps) ** self.gamma for t in self.tasks]
+        norm_w = _normalize_clamped_weights(raw_w, min_weight=self.min_weight, max_weight=self.max_weight)
+        for idx, w_val in enumerate(norm_w):
+            self.task_weights[idx] = float(w_val)
+
+    def compute_weighted_losses(
+        self, raw_losses: Dict[str, torch.Tensor]
+    ) -> Tuple[Dict[str, torch.Tensor], Dict[str, float]]:
+        weighted: Dict[str, torch.Tensor] = {}
+        for idx, t in enumerate(self.tasks):
+            if t in raw_losses:
+                w_val = float(self.task_weights[idx].detach().item())
+                weighted[t] = raw_losses[t].float() * w_val
+        return weighted, self.get_weight_logs()
+
+    def get_weight_logs(self) -> Dict[str, float]:
+        logs: Dict[str, float] = {}
+        for idx, t in enumerate(self.tasks):
+            logs[f"w_{t}"] = float(self.task_weights[idx].detach().item())
+            if t in self.ema_losses:
+                logs[f"rpw_d_{t}"] = float(self.ema_losses[t])
+            if t in self.init_losses:
+                logs[f"rpw_l0_{t}"] = float(self.init_losses[t])
+        return logs
+
+
 class UncertaintyDifficultyWeighter(BaseTaskWeighter):
     """Innovation 2: Uncertainty-Difficulty Collaborative Weighting (UDW).
 
@@ -285,7 +480,8 @@ class GradNormWeighter(BaseTaskWeighter):
         self, raw_losses: Dict[str, torch.Tensor]
     ) -> Tuple[Dict[str, torch.Tensor], Dict[str, float]]:
         active = [t for t in self.tasks if t in raw_losses]
-        if self.init_losses is None and active:
+        # Avoid prematurely locking init_losses when det is active; update_weights handles positive-step init
+        if self.init_losses is None and active and ("det" not in self.tasks):
             self.init_losses = {
                 t: max(float(raw_losses[t].detach().item()), 1e-6) for t in active
             }
@@ -303,6 +499,7 @@ class GradNormWeighter(BaseTaskWeighter):
         raw_losses: Dict[str, torch.Tensor],
         shared_last_params: Sequence[nn.Parameter],
         scaler: Optional[torch.amp.GradScaler] = None,
+        has_det_pos: bool = True,
     ) -> None:
         """Perform one GradNorm weight update using gradient norms wrt last shared backbone stage."""
         active_indices = [idx for idx, t in enumerate(self.tasks) if t in raw_losses]
@@ -310,6 +507,9 @@ class GradNormWeighter(BaseTaskWeighter):
             return
 
         if self.init_losses is None:
+            # Skip locking init_losses on all-negative batches when detection is active
+            if "det" in self.tasks and not bool(has_det_pos):
+                return
             self.init_losses = {
                 self.tasks[idx]: max(float(raw_losses[self.tasks[idx]].detach().item()), 1e-6)
                 for idx in active_indices
@@ -377,7 +577,7 @@ def build_task_weighter(cfg: Dict[str, Any], tasks: Sequence[str]) -> BaseTaskWe
     """Instantiate task weighting module from resolved YAML config."""
     opt_cfg = cfg.get("optim", {})
     w_cfg = opt_cfg.get("weighting", {})
-    method = str(w_cfg.get("method", "udw")).strip().lower()
+    method = str(w_cfg.get("method", "rpw")).strip().lower()
 
     if len(tasks) <= 1 or method == "equal":
         return EqualWeighter(tasks=tasks, static_weights=w_cfg.get("static_weights"))
@@ -393,13 +593,14 @@ def build_task_weighter(cfg: Dict[str, Any], tasks: Sequence[str]) -> BaseTaskWe
             temperature=float(w_cfg.get("temperature", 2.0)),
             ema_alpha=float(w_cfg.get("ema_alpha", 0.8)),
         )
-    if method == "udw":
-        return UncertaintyDifficultyWeighter(
+    if method in ("rpw", "udw"):
+        return RelativeProgressWeighter(
             tasks=tasks,
-            temperature=float(w_cfg.get("temperature", 2.0)),
-            ema_alpha=float(w_cfg.get("ema_alpha", 0.8)),
-            min_log_var=float(w_cfg.get("min_log_var", -4.0)),
-            max_log_var=float(w_cfg.get("max_log_var", 4.0)),
+            anchor_steps=int(w_cfg.get("anchor_steps", 8)),
+            gamma=float(w_cfg.get("gamma", 1.0)),
+            ema_alpha=float(w_cfg.get("ema_alpha", 0.7)),
+            min_weight=float(w_cfg.get("min_weight", 0.25)),
+            max_weight=float(w_cfg.get("max_weight", 2.0)),
         )
     if method == "gradnorm":
         return GradNormWeighter(
@@ -407,4 +608,6 @@ def build_task_weighter(cfg: Dict[str, Any], tasks: Sequence[str]) -> BaseTaskWe
             alpha=float(w_cfg.get("alpha", 1.5)),
             lr=float(w_cfg.get("lr", 0.025)),
         )
-    raise ValueError(f"Unsupported weighting method '{method}'. Choose from: equal, uw, dwa, udw, gradnorm")
+    raise ValueError(
+        f"Unsupported weighting method '{method}'. Choose from: equal, uw, dwa, rpw, udw, gradnorm"
+    )

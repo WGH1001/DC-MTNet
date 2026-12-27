@@ -6,6 +6,7 @@ experiment:
 loss:
   cls:
     label_smoothing: 0.05
+    binary_label_smoothing: 0.02
   seg:
     focal_gamma: 2.0
     focal_weight: 1.0
@@ -25,11 +26,12 @@ optim:
   warmup_epochs: 5
   min_lr_ratio: 0.01
   weighting:
-    method: "udw"
-    temperature: 2.0
-    ema_alpha: 0.8
-    min_log_var: -4.0
-    max_log_var: 4.0
+    method: "rpw"
+    anchor_steps: 8
+    gamma: 1.0
+    ema_alpha: 0.7
+    min_weight: 0.25
+    max_weight: 2.0
   grad_rectifier:
     method: "lcgr"
     conflict_thresh: 0.0

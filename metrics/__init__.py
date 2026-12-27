@@ -5,9 +5,13 @@ from metrics.cls_metrics import ClassificationMeter
 from metrics.det_metrics import DetectionMeter, count_missed_gt_boxes
 from metrics.mtl_summary import (
     PRIMARY_TASK_METRICS,
+    bootstrap_paired_ci,
     compute_composite_score,
     compute_delta_m,
+    compute_sample_level_significance,
     extract_primary_task_scores,
+    mcnemar_test,
+    paired_sample_wilcoxon,
     paired_significance_test,
     summarize_multiseed,
 )
@@ -25,4 +29,8 @@ __all__ = [
     "compute_delta_m",
     "summarize_multiseed",
     "paired_significance_test",
+    "paired_sample_wilcoxon",
+    "mcnemar_test",
+    "bootstrap_paired_ci",
+    "compute_sample_level_significance",
 ]

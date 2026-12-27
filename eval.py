@@ -17,6 +17,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from data.corruptions import CORRUPTION_TYPES, SEVERITY_LEVELS
+from data.mask_to_box import MorphBoxConfig
 from engine.evaluator import build_evaluator
 from models.baselines.mtl_architectures import build_mtl_model
 from train import build_dataloaders, load_experiment_config, resolve_device, resolve_seed
@@ -41,6 +42,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", type=str, default=None, help="Directory to write JSON evaluation outputs.")
     parser.add_argument("--split", type=str, default="test", choices=("val", "test"))
     parser.add_argument("--industrial-c", action="store_true", help="Run E4 Industrial-C corruption benchmark.")
+    parser.add_argument(
+        "--seg-postproc-eval",
+        action="store_true",
+        help="Evaluate zero-training STL-Seg + mask morphological post-processing (->Cls/Det) baseline.",
+    )
     parser.add_argument(
         "--no-overwrite-summary",
         action="store_true",
@@ -149,17 +155,74 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
     use_amp = bool(cfg.get("train", {}).get("amp", True)) and device.type == "cuda"
     amp_dtype = torch.bfloat16 if str(cfg.get("train", {}).get("amp_dtype", "fp16")).lower() == "bf16" else torch.float16
 
+    if args.seg_postproc_eval:
+        data_cfg = cfg.get("data", {})
+        morph_raw = data_cfg.get("morph_box") or {}
+        morph_cfg = MorphBoxConfig(
+            close_kernel=int(morph_raw.get("close_kernel", 3)),
+            min_area_px=int(morph_raw.get("min_area_px", 16)),
+            min_box_side=int(morph_raw.get("min_box_side", 2)),
+            merge_distance_px=int(morph_raw.get("merge_distance_px", 4)),
+            merge_containment_thresh=float(morph_raw.get("merge_containment_thresh", 0.70)),
+        )
+        post_tasks = ["cls", "seg", "det"] if int(data_cfg.get("num_det_classes", 0)) > 0 else ["cls", "seg"]
+        post_evaluator = build_evaluator(cfg, post_tasks)
+        post_metrics = post_evaluator.evaluate_seg_postproc(
+            model=model,
+            dataloader=eval_loader,
+            device=device,
+            morph_cfg=morph_cfg,
+            use_amp=use_amp,
+            amp_dtype=amp_dtype,
+            collect_per_sample=True,
+        )
+        post_per_sample = post_metrics.pop("per_sample", None)
+        post_summary = {
+            "experiment_name": f"{cfg.get('experiment', {}).get('name', out_dir.name)}_postproc",
+            "source_experiment": cfg.get("experiment", {}).get("name", out_dir.name),
+            "dataset": data_cfg.get("name", "unknown"),
+            "backbone": cfg.get("model", {}).get("backbone", "convnext_tiny"),
+            "seed": seed,
+            "tasks": post_tasks,
+            "eval_split": args.split,
+            "checkpoint": str(Path(args.checkpoint).resolve()) if args.checkpoint else None,
+            "det_eval_backend": post_metrics.get("det_eval_backend"),
+            "timing": post_metrics.get("timing"),
+            "test_metrics": post_metrics,
+        }
+        post_path = out_dir / "seg_postproc_summary.json"
+        with post_path.open("w", encoding="utf-8") as f:
+            json.dump(post_summary, f, indent=2, ensure_ascii=False)
+        if post_per_sample is not None:
+            with (out_dir / "seg_postproc_per_sample.json").open("w", encoding="utf-8") as f:
+                json.dump(post_per_sample, f, indent=2, ensure_ascii=False)
+        timing = post_metrics.get("timing", {})
+        print(
+            f"[seg-postproc] Split={args.split} | composite={post_metrics['composite_score']:.4f} | "
+            f"primary={post_metrics['primary_scores']} | "
+            f"total={timing.get('avg_total_ms', 0.0):.2f}ms ({timing.get('end_to_end_fps', 0.0):.1f} FPS) | "
+            f"det_backend={post_metrics.get('det_eval_backend')}"
+        )
+        return {"seg_postproc_summary": post_summary, "seg_postproc_path": str(post_path)}
+
     test_metrics = evaluator.evaluate(
         model=model,
         dataloader=eval_loader,
         device=device,
         use_amp=use_amp,
         amp_dtype=amp_dtype,
+        collect_per_sample=(args.split == "test"),
+        keep_vis_arrays=False,
     )
+    per_sample = test_metrics.pop("per_sample", None)
 
     summary_path = out_dir / "test_summary.json"
     summary_exists = summary_path.is_file()
     skip_summary_write = bool(args.no_overwrite_summary) or (bool(args.industrial_c) and summary_exists)
+
+    if per_sample is not None and (not skip_summary_write or not (out_dir / "per_sample_eval.json").is_file()):
+        with (out_dir / "per_sample_eval.json").open("w", encoding="utf-8") as f:
+            json.dump(per_sample, f, indent=2, ensure_ascii=False)
 
     summary: Dict[str, Any] = {}
     if summary_exists:

@@ -215,8 +215,14 @@ class DiagnosticsEngine:
         save_dir: Union[str, Path],
         max_batches: int = 16,
         use_amp: bool = True,
+        amp_dtype: torch.dtype = torch.float16,
     ) -> Dict[str, Any]:
-        """Extract Stage 1-4 task-specific features and compute 3x3 cross-task linear CKA matrices."""
+        """Extract Stage 1-4 head-input task features (task_output_feats) and compute 3x3 linear CKA matrices.
+
+        Main figure and `stages` strictly measure final features sent into task heads (F_hat_t = F + Delta_t)
+        for apples-to-apples comparison with Hard-Sharing. When adapter residuals (`adapter_deltas`) are present,
+        also writes `delta_stages` into `cka_summary.json` as auxiliary decoupling evidence.
+        """
         out_dir = Path(save_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         was_training = model.training
@@ -226,33 +232,43 @@ class DiagnosticsEngine:
         feats_buf: Dict[int, Dict[str, List[np.ndarray]]] = {
             s: {t: [] for t in tasks} for s in range(4)
         }
+        delta_buf: Dict[int, Dict[str, List[np.ndarray]]] = {
+            s: {t: [] for t in tasks} for s in range(4)
+        }
+        has_deltas = False
         amp_enabled = bool(use_amp) and device.type == "cuda"
 
         for b_idx, batch in enumerate(dataloader):
             if b_idx >= max_batches:
                 break
             images = batch["images"].to(device, non_blocking=True)
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=amp_enabled):
                 out = model(images, return_diagnostics=True)
             diag = out.get("diagnostics") or {}
-            low_rank = diag.get("decoupled_low_rank")
-            if not low_rank:
-                continue
-            for t in tasks:
-                if t not in low_rank:
-                    continue
-                for s in range(min(4, len(low_rank[t]))):
-                    # GAP (B, C, H, W) -> (B, C)
-                    vec = low_rank[t][s].float().mean(dim=(2, 3)).cpu().numpy()
-                    feats_buf[s][t].append(vec)
+            primary_feats = diag.get("task_output_feats") or diag.get("decoupled_low_rank")
+            if primary_feats:
+                for t in tasks:
+                    if t not in primary_feats:
+                        continue
+                    for s in range(min(4, len(primary_feats[t]))):
+                        # GAP (B, C, H, W) -> (B, C)
+                        vec = primary_feats[t][s].float().mean(dim=(2, 3)).cpu().numpy()
+                        feats_buf[s][t].append(vec)
 
-        cka_summary: Dict[str, Dict[str, Any]] = {"tasks": tasks, "stages": {}}
-        fig, axes = plt.subplots(1, 4, figsize=(14, 3.6), dpi=150)
+            deltas = diag.get("adapter_deltas")
+            if deltas:
+                has_deltas = True
+                for t in tasks:
+                    if t not in deltas:
+                        continue
+                    for s in range(min(4, len(deltas[t]))):
+                        vec_d = deltas[t][s].float().mean(dim=(2, 3)).cpu().numpy()
+                        delta_buf[s][t].append(vec_d)
 
-        for s_idx, st in enumerate(STAGE_NAMES):
+        def _compute_stage_cka(buf: Dict[int, Dict[str, List[np.ndarray]]], s_idx: int) -> np.ndarray:
             mat = np.eye(len(tasks), dtype=np.float64)
             stacked = {
-                t: (np.concatenate(feats_buf[s_idx][t], axis=0) if feats_buf[s_idx][t] else None)
+                t: (np.concatenate(buf[s_idx][t], axis=0) if buf[s_idx][t] else None)
                 for t in tasks
             }
             for i, ti in enumerate(tasks):
@@ -263,8 +279,24 @@ class DiagnosticsEngine:
                         val = compute_linear_cka(stacked[ti], stacked[tj])
                         mat[i, j] = val
                         mat[j, i] = val
+            return mat
 
+        cka_summary: Dict[str, Any] = {
+            "tasks": tasks,
+            "caliber": "task_output_feats",
+            "stages": {},
+        }
+        if has_deltas:
+            cka_summary["delta_stages"] = {}
+
+        fig, axes = plt.subplots(1, 4, figsize=(14, 3.6), dpi=150)
+
+        for s_idx, st in enumerate(STAGE_NAMES):
+            mat = _compute_stage_cka(feats_buf, s_idx)
             cka_summary["stages"][st] = mat.tolist()
+            if has_deltas:
+                cka_summary["delta_stages"][st] = _compute_stage_cka(delta_buf, s_idx).tolist()
+
             ax = axes[s_idx]
             im = ax.imshow(mat, vmin=0.0, vmax=1.0, cmap="viridis")
             ax.set_xticks(range(len(tasks)))
