@@ -359,11 +359,15 @@ class Evaluator:
             seg_preds_np = seg_meter.update(seg_logits, batch["seg_masks"])
 
             t_post0 = time.perf_counter()
+            min_area_px = max(1, int(morph_cfg.min_area_px))
             if self.num_seg_classes == 1:
                 fg_probs_np = torch.sigmoid(seg_logits).cpu().numpy()  # (B, 1, H, W)
                 max_fg = fg_probs_np[:, 0].max(axis=(1, 2))            # (B,)
                 cls_logits_cont = torch.from_numpy(_probs_to_binary_logits(max_fg[:, None]))
-                hard_preds = (seg_preds_np.reshape(b_size, -1).max(axis=1) > 0).astype(np.int64)
+                hard_preds = np.asarray(
+                    [1 if int((seg_preds_np[i] > 0).sum()) >= min_area_px else 0 for i in range(b_size)],
+                    dtype=np.int64,
+                )
             else:
                 probs_np = torch.softmax(seg_logits, dim=1).cpu().numpy()  # (B, C_seg, H, W)
                 fg_probs_np = probs_np[:, 1:]                              # (B, K_fg, H, W)
@@ -372,7 +376,10 @@ class Evaluator:
                     cls_logits_cont = torch.from_numpy(_probs_to_binary_logits(max_fg))
                     hard_preds = np.stack(
                         [
-                            (seg_preds_np == c).any(axis=(1, 2)).astype(np.int64)
+                            np.asarray(
+                                [1 if int((seg_preds_np[i] == c).sum()) >= min_area_px else 0 for i in range(b_size)],
+                                dtype=np.int64,
+                            )
                             for c in range(1, self.num_seg_classes)
                         ],
                         axis=1,
@@ -389,7 +396,7 @@ class Evaluator:
                                 seg_preds_np[i],
                                 cls_mode=self.cls_mode,
                                 num_fg_classes=self.num_det_classes,
-                                min_area_px=1,
+                                min_area_px=min_area_px,
                             )
                             for i in range(b_size)
                         ],
@@ -418,7 +425,11 @@ class Evaluator:
                             iy2 = max(iy1 + 1, min(h_img, int(math.ceil(float(box[3])))))
                             cls_ch = min(int(lbl), fg_probs_np.shape[1] - 1)
                             roi_p = fg_probs_np[i, cls_ch, iy1:iy2, ix1:ix2]
-                            scores_list.append(float(roi_p.mean()) if roi_p.size > 0 else 0.5)
+                            fg_roi = seg_preds_np[i, iy1:iy2, ix1:ix2] == (int(lbl) + 1)
+                            if bool(fg_roi.any()):
+                                scores_list.append(float(roi_p[fg_roi].mean()))
+                            else:
+                                scores_list.append(float(roi_p.mean()) if roi_p.size > 0 else 0.5)
                         scores_np = np.asarray(scores_list, dtype=np.float32)
                     else:
                         scores_np = np.zeros((0,), dtype=np.float32)

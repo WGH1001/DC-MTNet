@@ -450,7 +450,7 @@ class Trainer:
             "model_name": self.cfg.get("model", {}).get("name", "dc_mtnet"),
             "backbone": self.cfg.get("model", {}).get("backbone", "convnext_tiny"),
             "adapter_type": self.cfg.get("model", {}).get("adapter", {}).get("type", "foda"),
-            "weighting_method": self.cfg.get("optim", {}).get("weighting", {}).get("method", "udw"),
+            "weighting_method": self.cfg.get("optim", {}).get("weighting", {}).get("method", "rpw"),
             "rectifier_method": self.cfg.get("optim", {}).get("grad_rectifier", {}).get("method", "lcgr"),
             "seed": int(
                 self.cfg.get("train", {}).get("seed", self.cfg.get("experiment", {}).get("seed", 42))

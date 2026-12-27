@@ -180,7 +180,7 @@ class TestPhase5RPWGradNormAndLabelSmoothing(unittest.TestCase):
         rpw.on_epoch_end({"cls": 0.02, "seg": 0.8, "det": 1.8})
         self.assertTrue(torch.allclose(rpw.task_weights, torch.ones(3)))
 
-        # 4th positive step completes anchoring
+        # 4th positive step completes anchoring; finish anchoring epoch (weights stay 1.0)
         rpw.observe_step(
             {"cls": torch.tensor(1.0), "seg": torch.tensor(1.0), "det": torch.tensor(2.0)},
             {"det_num_pos": 4.0},
@@ -188,7 +188,10 @@ class TestPhase5RPWGradNormAndLabelSmoothing(unittest.TestCase):
         self.assertTrue(rpw.is_anchored)
         self.assertAlmostEqual(rpw.init_losses["cls"], 1.0, places=5)
         self.assertAlmostEqual(rpw.init_losses["det"], 2.0, places=5)
+        rpw.on_epoch_end({"cls": 1.0, "seg": 1.0, "det": 2.0})
+        self.assertTrue(torch.allclose(rpw.task_weights, torch.ones(3)))
 
+        # Next epoch (fallback path with epoch_valid_counts == 0):
         # Saturated/overfitting cls (0.01 / 1.0 = 0.01) vs slower seg (0.7) & det (1.8 / 2.0 = 0.9)
         rpw.on_epoch_end({"cls": 0.01, "seg": 0.70, "det": 1.80})
         w = rpw.task_weights.tolist()
@@ -495,6 +498,136 @@ class TestPhase5CKAFcosPostprocAndSampleStats(unittest.TestCase):
             self.assertIn("Wilcoxon(Dice)", md)
             self.assertIn("McNemar(Cls)", md)
             self.assertIn("+**", md)
+
+            tex = Path(agg["tex_path"]).read_text(encoding="utf-8")
+            self.assertIn("Wilcoxon", tex)
+            self.assertIn("$^{+**}$", tex)
+
+    def test_rpw_same_distribution_epoch_averaging_ignores_all_negative_batches(self) -> None:
+        rpw = RelativeProgressWeighter(
+            tasks=["cls", "seg", "det"],
+            anchor_steps=4,
+            gamma=1.0,
+            ema_alpha=1.0,
+            min_weight=0.25,
+            max_weight=2.0,
+        )
+        # Anchor over 4 positive batches: L0 = (1.0, 1.0, 2.0)
+        for _ in range(4):
+            rpw.observe_step(
+                {"cls": torch.tensor(1.0), "seg": torch.tensor(1.0), "det": torch.tensor(2.0)},
+                {"det_num_pos": 4.0},
+            )
+        self.assertTrue(rpw.is_anchored)
+        # End anchoring epoch (clears epoch_valid_sums/counts cleanly)
+        rpw.on_epoch_end({"cls": 1.0, "seg": 1.0, "det": 2.0})
+        self.assertEqual(rpw.epoch_valid_counts, {"cls": 0, "seg": 0, "det": 0})
+
+        # Next epoch: 50% positive batches (L_det=1.6) interleaved with 50% all-negative batches (L_det=0.01)
+        for _ in range(4):
+            rpw.observe_step(
+                {"cls": torch.tensor(0.2), "seg": torch.tensor(0.8), "det": torch.tensor(1.6)},
+                {"det_num_pos": 3.0},
+            )
+            rpw.observe_step(
+                {"cls": torch.tensor(0.2), "seg": torch.tensor(0.05), "det": torch.tensor(0.01)},
+                {"det_num_pos": 0.0},
+            )
+
+        # Mid-epoch extra state must preserve epoch_valid_sums/counts across state_dict round-trip
+        snap = rpw.state_dict()
+        rpw_clone = RelativeProgressWeighter(tasks=["cls", "seg", "det"], anchor_steps=4, ema_alpha=1.0)
+        rpw_clone.load_state_dict(snap)
+        self.assertEqual(rpw_clone.epoch_valid_counts, {"cls": 4, "seg": 4, "det": 4})
+
+        # Pass diluted all-batch mean (det=0.805); RPW must use positive-only average (det=1.6 -> d_det=0.80)
+        rpw.on_epoch_end({"cls": 0.2, "seg": 0.425, "det": 0.805})
+        self.assertAlmostEqual(rpw.ema_losses["det"], 0.80, places=5)
+        self.assertAlmostEqual(rpw.ema_losses["seg"], 0.80, places=5)
+        self.assertAlmostEqual(rpw.ema_losses["cls"], 0.20, places=5)
+        self.assertEqual(rpw.epoch_valid_counts, {"cls": 0, "seg": 0, "det": 0})
+        w = rpw.task_weights.tolist()
+        self.assertAlmostEqual(w[1], w[2], places=5)
+        self.assertGreater(w[2], w[0])
+
+    def test_seg_postproc_slender_fg_scoring_and_min_area_denoising(self) -> None:
+        from data.mask_to_box import MorphBoxConfig
+        from engine.evaluator import Evaluator
+
+        # Build deterministic mock STL-Seg model for 2 binary-seg images (128x128):
+        # - Sample 0: normal image with 1 isolated noise pixel (< min_area_px=16) predicted at logit=+6.0
+        # - Sample 1: slender diagonal scratch (20,20)->(90,90) occupying <5% of its 71x71 bbox, logit=+4.0 on fg, -4.0 on bg
+        logits = torch.full((2, 1, 128, 128), -4.0, dtype=torch.float32)
+        logits[0, 0, 50, 50] = 6.0  # 1-px isolated noise on normal image
+        gt_masks = torch.zeros((2, 128, 128), dtype=torch.long)
+        for p in range(20, 91):
+            logits[1, 0, p : p + 2, p : p + 2] = 4.0
+            gt_masks[1, p : p + 2, p : p + 2] = 1
+
+        class _MockSegModel(torch.nn.Module):
+            def __init__(self, fixed_logits: torch.Tensor) -> None:
+                super().__init__()
+                self.heads = torch.nn.ModuleDict({"seg": torch.nn.Identity()})
+                self.register_buffer("fixed_logits", fixed_logits)
+
+            def forward(self, x: torch.Tensor, return_diagnostics: bool = False):
+                return {"seg": self.fixed_logits[: x.shape[0]].to(x.device)}
+
+        mock_batch = {
+            "images": torch.zeros((2, 3, 128, 128), dtype=torch.float32),
+            "cls_targets": torch.tensor([[0.0], [1.0]], dtype=torch.float32),
+            "seg_masks": gt_masks,
+            "det_boxes": [
+                torch.zeros((0, 4), dtype=torch.float32),
+                torch.tensor([[20.0, 20.0, 92.0, 92.0]], dtype=torch.float32),
+            ],
+            "det_labels": [
+                torch.zeros((0,), dtype=torch.long),
+                torch.tensor([0], dtype=torch.long),
+            ],
+            "meta": [
+                {"sample_id": "normal_noise1px", "image_rel_path": "0.png"},
+                {"sample_id": "slender_scratch", "image_rel_path": "1.png"},
+            ],
+        }
+
+        # Intercept decoded box score by wrapping DetectionMeter.update cleanly via direct verification
+        model = _MockSegModel(logits)
+        ev = Evaluator(tasks=["cls", "seg", "det"], cls_mode="binary", num_cls_classes=1, num_seg_classes=1, num_det_classes=1)
+
+        captured_scores = []
+        from metrics.det_metrics import DetectionMeter
+        orig_update = DetectionMeter.update
+
+        def _spy_update(self_m, decoded_preds, *a, **kw):
+            for dp in decoded_preds:
+                captured_scores.append(dp["scores"].detach().cpu().numpy().tolist())
+            return orig_update(self_m, decoded_preds, *a, **kw)
+
+        DetectionMeter.update = _spy_update
+        try:
+            res = ev.evaluate_seg_postproc(
+                model=model,
+                dataloader=[mock_batch],
+                device=torch.device("cpu"),
+                morph_cfg=MorphBoxConfig(close_kernel=3, min_area_px=16),
+                use_amp=False,
+                collect_per_sample=True,
+            )
+        finally:
+            DetectionMeter.update = orig_update
+
+        # 1) Isolated 1-px noise (< min_area_px=16) must NOT trigger false positive classification or box
+        self.assertTrue(res["per_sample"][0]["cls_correct"])
+        self.assertTrue(res["per_sample"][1]["cls_correct"])
+        self.assertAlmostEqual(res["cls"]["acc"], 1.0, places=5)
+        self.assertAlmostEqual(res["cls"]["macro_f1"], 1.0, places=5)
+        self.assertEqual(captured_scores[0], [])
+
+        # 2) Slender diagonal scratch box score uses foreground-pixel mean (~sigmoid(4)=0.982), NOT diluted bbox mean (<0.10)
+        self.assertEqual(len(captured_scores[1]), 1)
+        self.assertGreater(captured_scores[1][0], 0.95)
+        self.assertGreater(res["det"]["mAP50"], 0.99)
 
     def test_wave1_script_contains_2x2_factorial_controls_and_postproc_lf(self) -> None:
         w1 = REPO_ROOT / "scripts" / "featurize" / "run_wave1_validate.sh"

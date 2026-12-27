@@ -237,7 +237,7 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
                 "model_name": cfg.get("model", {}).get("name", "dc_mtnet"),
                 "backbone": cfg.get("model", {}).get("backbone", "convnext_tiny"),
                 "adapter_type": cfg.get("model", {}).get("adapter", {}).get("type", "foda"),
-                "weighting_method": cfg.get("optim", {}).get("weighting", {}).get("method", "udw"),
+                "weighting_method": cfg.get("optim", {}).get("weighting", {}).get("method", "rpw"),
                 "rectifier_method": cfg.get("optim", {}).get("grad_rectifier", {}).get("method", "lcgr"),
                 "seed": seed,
                 "tasks": tasks,

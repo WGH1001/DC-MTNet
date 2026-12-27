@@ -709,7 +709,7 @@ def aggregate_outputs(
     tex_lines = [
         r"\begin{table*}[t]",
         r"\centering",
-        r"\caption{Multi-seed quantitative comparison (Mean $\pm$ Std, $\Delta_m$ relative to same-backbone STL).}",
+        r"\caption{Multi-seed quantitative comparison (Mean $\pm$ Std, $\Delta_m$ relative to same-backbone STL; significance stars from sample-level paired Wilcoxon on fg-Dice / McNemar on Cls).}",
         r"\begin{tabular}{llllcccccc}",
         r"\toprule",
         r"Dataset & Backbone & Method & Tasks & Cls F1 & Seg fg-IoU & Seg mIoU & Det mAP@50 & Comp. & $\Delta_m$ (\%) \\",
@@ -718,8 +718,19 @@ def aggregate_outputs(
     for e in group_entries:
         agg = e["aggregated"]
         sig = e.get("significance_vs_ref") or {}
+        s_sig = e.get("sample_significance_vs_ref") or {}
         star = ""
-        sig_dir = sig.get("sig_ttest_dir", sig.get("sig_ttest", ""))
+        if s_sig.get("is_reference") or sig.get("is_reference"):
+            sig_dir = ""
+        elif s_sig:
+            if "seg" in e["tasks"] and isinstance(s_sig.get("seg_fg_dice"), dict):
+                sig_dir = str(s_sig["seg_fg_dice"].get("sig_dir", ""))
+            elif isinstance(s_sig.get("cls_correct"), dict):
+                sig_dir = str(s_sig["cls_correct"].get("sig_dir", ""))
+            else:
+                sig_dir = str(sig.get("sig_ttest_dir", sig.get("sig_ttest", "")))
+        else:
+            sig_dir = str(sig.get("sig_ttest_dir", sig.get("sig_ttest", "")))
         if sig_dir:
             star = f"$^{{{sig_dir}}}$"
 

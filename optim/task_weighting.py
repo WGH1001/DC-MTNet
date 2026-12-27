@@ -255,6 +255,8 @@ class RelativeProgressWeighter(BaseTaskWeighter):
         self.init_losses: Dict[str, float] = {}
         self.anchor_sums: Dict[str, float] = {t: 0.0 for t in self.tasks}
         self.anchor_counts: Dict[str, int] = {t: 0 for t in self.tasks}
+        self.epoch_valid_sums: Dict[str, float] = {t: 0.0 for t in self.tasks}
+        self.epoch_valid_counts: Dict[str, int] = {t: 0 for t in self.tasks}
         self.ema_losses: Dict[str, float] = {}
 
     @property
@@ -271,6 +273,8 @@ class RelativeProgressWeighter(BaseTaskWeighter):
             "init_losses": {k: float(v) for k, v in self.init_losses.items()},
             "anchor_sums": {k: float(v) for k, v in self.anchor_sums.items()},
             "anchor_counts": {k: int(v) for k, v in self.anchor_counts.items()},
+            "epoch_valid_sums": {k: float(v) for k, v in self.epoch_valid_sums.items()},
+            "epoch_valid_counts": {k: int(v) for k, v in self.epoch_valid_counts.items()},
             "ema_losses": {k: float(v) for k, v in self.ema_losses.items()},
         }
 
@@ -280,8 +284,12 @@ class RelativeProgressWeighter(BaseTaskWeighter):
         self.init_losses = {k: float(v) for k, v in (state.get("init_losses") or {}).items()}
         raw_sums = state.get("anchor_sums") or {}
         raw_cnts = state.get("anchor_counts") or {}
+        raw_ep_sums = state.get("epoch_valid_sums") or {}
+        raw_ep_cnts = state.get("epoch_valid_counts") or {}
         self.anchor_sums = {t: float(raw_sums.get(t, 0.0)) for t in self.tasks}
         self.anchor_counts = {t: int(raw_cnts.get(t, 0)) for t in self.tasks}
+        self.epoch_valid_sums = {t: float(raw_ep_sums.get(t, 0.0)) for t in self.tasks}
+        self.epoch_valid_counts = {t: int(raw_ep_cnts.get(t, 0)) for t in self.tasks}
         self.ema_losses = {k: float(v) for k, v in (state.get("ema_losses") or {}).items()}
 
     def observe_step(
@@ -289,33 +297,46 @@ class RelativeProgressWeighter(BaseTaskWeighter):
         raw_losses: Dict[str, torch.Tensor],
         loss_logs: Optional[Dict[str, float]] = None,
     ) -> None:
-        """Accumulate valid positive-batch steps to lock initial per-task loss scale anchors."""
-        if self.is_anchored:
-            return
+        """Accumulate valid positive-batch steps for both initial anchoring and same-distribution epoch averages."""
         if "det" in self.tasks and loss_logs is not None and "det_num_pos" in loss_logs:
             if float(loss_logs["det_num_pos"]) <= 0.0:
                 return
 
         for t in self.tasks:
-            if t in self.init_losses or t not in raw_losses:
+            if t not in raw_losses:
                 continue
             val = float(raw_losses[t].detach().item())
-            if not math.isfinite(val) or val <= 0.0:
+            if not math.isfinite(val):
                 continue
-            self.anchor_sums[t] = self.anchor_sums.get(t, 0.0) + val
-            self.anchor_counts[t] = self.anchor_counts.get(t, 0) + 1
-            if self.anchor_counts[t] >= self.anchor_steps:
-                self.init_losses[t] = max(self.anchor_sums[t] / float(self.anchor_counts[t]), self.eps)
+            if t not in self.init_losses and val > 0.0:
+                self.anchor_sums[t] = self.anchor_sums.get(t, 0.0) + val
+                self.anchor_counts[t] = self.anchor_counts.get(t, 0) + 1
+                if self.anchor_counts[t] >= self.anchor_steps:
+                    self.init_losses[t] = max(self.anchor_sums[t] / float(self.anchor_counts[t]), self.eps)
+            self.epoch_valid_sums[t] = self.epoch_valid_sums.get(t, 0.0) + val
+            self.epoch_valid_counts[t] = self.epoch_valid_counts.get(t, 0) + 1
 
     def on_epoch_end(self, epoch_mean_losses: Dict[str, float]) -> None:
+        # Prefer same-distribution positive-batch epoch averages when available; fallback to argument
+        effective_means: Dict[str, float] = {}
+        for t in self.tasks:
+            cnt = int(self.epoch_valid_counts.get(t, 0))
+            if cnt > 0:
+                effective_means[t] = self.epoch_valid_sums[t] / float(cnt)
+            elif t in epoch_mean_losses:
+                effective_means[t] = float(epoch_mean_losses[t])
+        # Always clear per-epoch accumulators so prior epochs never bleed forward
+        self.epoch_valid_sums = {t: 0.0 for t in self.tasks}
+        self.epoch_valid_counts = {t: 0 for t in self.tasks}
+
         if len(self.tasks) < 2 or not self.is_anchored:
             self.task_weights.fill_(1.0)
             return
 
         for t in self.tasks:
-            if t not in epoch_mean_losses:
+            if t not in effective_means:
                 continue
-            val = float(epoch_mean_losses[t])
+            val = float(effective_means[t])
             if not math.isfinite(val):
                 continue
             norm_res = max(val, 0.0) / max(self.init_losses[t], self.eps)
