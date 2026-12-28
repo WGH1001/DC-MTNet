@@ -161,14 +161,16 @@ class TestPhase5RPWGradNormAndLabelSmoothing(unittest.TestCase):
             min_weight=0.25,
             max_weight=2.0,
         )
-        # All-negative detection steps must NOT advance anchoring
+        # All-negative detection steps must NOT advance det anchoring, while cls/seg retain full distribution
         for _ in range(5):
             rpw.observe_step(
-                {"cls": torch.tensor(0.5), "seg": torch.tensor(0.5), "det": torch.tensor(0.05)},
+                {"cls": torch.tensor(1.0), "seg": torch.tensor(1.0), "det": torch.tensor(0.05)},
                 {"det_num_pos": 0.0},
             )
         self.assertFalse(rpw.is_anchored)
         self.assertEqual(rpw.anchor_counts["det"], 0)
+        self.assertIn("cls", rpw.init_losses)
+        self.assertIn("seg", rpw.init_losses)
 
         # First 3 positive steps still anchoring -> weights stay equal 1.0
         for _ in range(3):
@@ -535,20 +537,22 @@ class TestPhase5CKAFcosPostprocAndSampleStats(unittest.TestCase):
             )
 
         # Mid-epoch extra state must preserve epoch_valid_sums/counts across state_dict round-trip
+        # Phase 5.2: cls & seg retain full distribution (8 batches), while det skips all-negative (4 batches)
         snap = rpw.state_dict()
         rpw_clone = RelativeProgressWeighter(tasks=["cls", "seg", "det"], anchor_steps=4, ema_alpha=1.0)
         rpw_clone.load_state_dict(snap)
-        self.assertEqual(rpw_clone.epoch_valid_counts, {"cls": 4, "seg": 4, "det": 4})
+        self.assertEqual(rpw_clone.epoch_valid_counts, {"cls": 8, "seg": 8, "det": 4})
 
-        # Pass diluted all-batch mean (det=0.805); RPW must use positive-only average (det=1.6 -> d_det=0.80)
+        # Pass diluted all-batch mean (det=0.805); RPW must use positive-only average for det (1.6 -> d_det=0.80)
+        # while cls (0.20) & seg (0.425) retain full-distribution means!
         rpw.on_epoch_end({"cls": 0.2, "seg": 0.425, "det": 0.805})
         self.assertAlmostEqual(rpw.ema_losses["det"], 0.80, places=5)
-        self.assertAlmostEqual(rpw.ema_losses["seg"], 0.80, places=5)
+        self.assertAlmostEqual(rpw.ema_losses["seg"], 0.425, places=5)
         self.assertAlmostEqual(rpw.ema_losses["cls"], 0.20, places=5)
         self.assertEqual(rpw.epoch_valid_counts, {"cls": 0, "seg": 0, "det": 0})
         w = rpw.task_weights.tolist()
-        self.assertAlmostEqual(w[1], w[2], places=5)
-        self.assertGreater(w[2], w[0])
+        self.assertGreater(w[2], w[1])
+        self.assertGreater(w[1], w[0])
 
     def test_seg_postproc_slender_fg_scoring_and_min_area_denoising(self) -> None:
         from data.mask_to_box import MorphBoxConfig
@@ -644,6 +648,452 @@ class TestPhase5CKAFcosPostprocAndSampleStats(unittest.TestCase):
             "e1_kolektor_sdd2_foda_pcgrad",
         ):
             self.assertIn(token, txt)
+
+        # Also verify Wave 2 script includes --seg-postproc-eval & strictly Unix LF
+        w2 = REPO_ROOT / "scripts" / "featurize" / "run_wave2_full.sh"
+        w2_raw = w2.read_bytes()
+        self.assertNotIn(b"\r\n", w2_raw, "CRLF detected in run_wave2_full.sh!")
+        self.assertIn("--seg-postproc-eval", w2_raw.decode("utf-8"))
+
+
+class TestPhase52RedTeamFixes(unittest.TestCase):
+    def tearDown(self) -> None:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def test_cls_head_4stage_activates_all_stage1_to_4_adapters_and_gcti_grads(self) -> None:
+        torch.manual_seed(42)
+        model = DCMTNet(
+            backbone_name="resnet34",
+            pretrained=False,
+            tasks=["cls", "seg", "det"],
+            adapter_rank=16,
+            use_gcti=True,
+        )
+        # 1) Backprop from cls head alone must reach Stage 1-4 cls adapters and seg_to_cls/det_to_cls GCTI
+        x = torch.randn(2, 3, 128, 128)
+        out = model(x)
+        model.zero_grad(set_to_none=True)
+        out["cls"].pow(2).mean().backward()
+
+        for s_idx in range(4):
+            cls_adp = model.adapter_bank.stage_adapters[s_idx]["cls"]
+            self.assertIsNotNone(cls_adp.gamma.grad, f"Stage {s_idx + 1} cls adapter gamma has None grad")
+            self.assertIsNotNone(cls_adp.up_proj.weight.grad, f"Stage {s_idx + 1} cls up_proj has None grad")
+            self.assertIsNotNone(cls_adp.down_proj[0].weight.grad, f"Stage {s_idx + 1} cls down_proj has None grad")
+            gcti = model.adapter_bank.stage_gcti[s_idx]
+            self.assertIsNotNone(
+                gcti.alphas["seg_to_cls"].grad, f"Stage {s_idx + 1} GCTI seg_to_cls alpha has None grad"
+            )
+            self.assertIsNotNone(
+                gcti.alphas["det_to_cls"].grad, f"Stage {s_idx + 1} GCTI det_to_cls alpha has None grad"
+            )
+
+        # 2) Full 3-task backward activates ALL adapter params & ALL GCTI alphas across Stage 1-4 (zero dead params)
+        model.zero_grad(set_to_none=True)
+        out2 = model(x)
+        loss_all = (
+            out2["cls"].pow(2).mean()
+            + out2["seg"].pow(2).mean()
+            + sum(t.pow(2).mean() for t in out2["det"]["cls_logits"])
+            + 0.05 * out2["l_orth"]
+        )
+        loss_all.backward()
+        for s_idx in range(4):
+            for t in ("cls", "seg", "det"):
+                adp = model.adapter_bank.stage_adapters[s_idx][t]
+                self.assertIsNotNone(adp.gamma.grad, f"Dead gamma at Stage {s_idx + 1}/{t}")
+            gcti = model.adapter_bank.stage_gcti[s_idx]
+            for k_name, alpha_p in gcti.alphas.items():
+                self.assertIsNotNone(alpha_p.grad, f"Dead GCTI alpha '{k_name}' at Stage {s_idx + 1}")
+
+    def test_micro_avg_fg_dice_no_1px_cliff_and_has_fg_gt_filters_normal_samples(self) -> None:
+        from metrics.seg_metrics import compute_sample_fg_dice
+
+        # 1) 1-px wrong-class noise on a 20x20 defect must NOT trigger a -50% macro-average cliff
+        gt = np.zeros((64, 64), dtype=np.int64)
+        gt[10:30, 10:30] = 1  # 400 px of class 1
+        pred = gt.copy()
+        pred[0, 0] = 2  # 1-px false positive of class 2
+
+        dice = compute_sample_fg_dice(pred, gt, num_classes=4)
+        expected = (2.0 * 400.0) / float(400 + 401)
+        self.assertAlmostEqual(dice, expected, places=6)
+        self.assertGreater(dice, 0.99)
+
+        # Empty GT + empty pred -> 1.0; empty GT + 1px pred -> 0.0
+        empty = np.zeros((32, 32), dtype=np.int64)
+        self.assertAlmostEqual(compute_sample_fg_dice(empty, empty, num_classes=4), 1.0, places=6)
+        fp1 = empty.copy()
+        fp1[5, 5] = 1
+        self.assertAlmostEqual(compute_sample_fg_dice(fp1, empty, num_classes=4), 0.0, places=6)
+
+        # 2) compute_sample_level_significance filters out defect-free normal samples (has_fg_gt=False)
+        rng = np.random.default_rng(7)
+        ref_records = []
+        oth_records = []
+        # 80 normal samples (has_fg_gt=False, both Dice=1.0)
+        for i in range(80):
+            ref_records.append(
+                {"sample_id": f"norm_{i:03d}", "cls_correct": True, "sample_fg_dice": 1.0, "has_fg_gt": False}
+            )
+            oth_records.append(
+                {"sample_id": f"norm_{i:03d}", "cls_correct": True, "sample_fg_dice": 1.0, "has_fg_gt": False}
+            )
+        # 20 true defect samples (has_fg_gt=True, ref ~ +0.10 higher Dice)
+        for i in range(20):
+            d_r = float(np.clip(0.85 + rng.normal(0.0, 0.03), 0.1, 0.99))
+            d_o = float(np.clip(d_r - 0.10, 0.05, 0.95))
+            ref_records.append(
+                {"sample_id": f"def_{i:03d}", "cls_correct": True, "sample_fg_dice": d_r, "has_fg_gt": True}
+            )
+            oth_records.append(
+                {"sample_id": f"def_{i:03d}", "cls_correct": False, "sample_fg_dice": d_o, "has_fg_gt": True}
+            )
+
+        sig = compute_sample_level_significance(ref_records, oth_records, n_bootstrap=500, seed=42)
+        self.assertEqual(sig["n_matched_samples"], 100)
+        self.assertIsNotNone(sig["seg_fg_dice"])
+        # Must strictly evaluate Dice on the 20 defect samples, NOT diluted across 100 samples!
+        self.assertEqual(sig["seg_fg_dice"]["n"], 20)
+        self.assertGreater(sig["seg_fg_dice"]["mean_diff"], 0.08)
+        self.assertEqual(sig["seg_fg_dice"]["sig_dir"], "+**")
+
+    def test_cls_loss_pos_weight_and_binary_label_smoothing_exact_negative_optimum(self) -> None:
+        import math
+
+        # 1) Binary mode: pos_weight=8.5 + binary_label_smoothing=0.02
+        loss_fn = ClassificationLoss(cls_mode="binary", binary_label_smoothing=0.02, pos_weight=8.5)
+        target_neg = torch.tensor([[0.0]], dtype=torch.float32)
+        target_pos = torch.tensor([[1.0]], dtype=torch.float32)
+
+        # Stationary point for negative sample must be EXACTLY p*=0.01 (NOT shifted to ~0.079 by pos_weight!)
+        z_neg_opt = torch.tensor([[math.log(0.01 / 0.99)]], dtype=torch.float32, requires_grad=True)
+        l_neg, _ = loss_fn(z_neg_opt, target_neg)
+        l_neg.backward()
+        self.assertAlmostEqual(float(z_neg_opt.grad.item()), 0.0, places=5)
+
+        # Optimize logit from 0.0 on negative sample -> must converge accurately to p=0.01
+        z_opt = torch.nn.Parameter(torch.zeros((1, 1), dtype=torch.float32))
+        opt = torch.optim.Adam([z_opt], lr=0.1)
+        for _ in range(400):
+            opt.zero_grad()
+            l_step, _ = loss_fn(z_opt, target_neg)
+            l_step.backward()
+            opt.step()
+        self.assertAlmostEqual(float(torch.sigmoid(z_opt).item()), 0.01, places=3)
+
+        # Positive sample stationary point must be p*=0.99, and at z=0 grad magnitude is exactly 8.5x negative
+        z_pos_opt = torch.tensor([[math.log(0.99 / 0.01)]], dtype=torch.float32, requires_grad=True)
+        l_pos, _ = loss_fn(z_pos_opt, target_pos)
+        l_pos.backward()
+        self.assertAlmostEqual(float(z_pos_opt.grad.item()), 0.0, places=5)
+
+        z0_p = torch.zeros((1, 1), dtype=torch.float32, requires_grad=True)
+        loss_fn(z0_p, target_pos)[0].backward()
+        z0_n = torch.zeros((1, 1), dtype=torch.float32, requires_grad=True)
+        loss_fn(z0_n, target_neg)[0].backward()
+        self.assertAlmostEqual(abs(float(z0_p.grad.item())) / abs(float(z0_n.grad.item())), 8.5, places=4)
+
+        # 2) Multilabel mode with per-class Severstal pos_weight=[3.6, 7.0, 1.2, 3.8]
+        ml_fn = ClassificationLoss(
+            cls_mode="multilabel", binary_label_smoothing=0.02, pos_weight=[3.6, 7.0, 1.2, 3.8]
+        )
+        z_ml = torch.full((2, 4), math.log(0.01 / 0.99), dtype=torch.float32, requires_grad=True)
+        t_ml = torch.zeros((2, 4), dtype=torch.float32)
+        ml_fn(z_ml, t_ml)[0].backward()
+        self.assertLess(float(z_ml.grad.abs().max().item()), 1e-5)
+
+    def test_fcos_ema_num_pos_no_all_negative_jump_and_rpw_step_boundary_accum(self) -> None:
+        from losses.det_loss import FCOSDetectionLoss
+
+        torch.manual_seed(42)
+        head = FCOSLiteHead(in_channels=[32, 64, 128, 256], num_classes=3, fpn_dim=32, use_mask_guided_assign=False)
+        det_loss = FCOSDetectionLoss().train()
+        feats = [
+            torch.randn(2, 32, 32, 32),
+            torch.randn(2, 64, 16, 16),
+            torch.randn(2, 128, 8, 8),
+            torch.randn(2, 256, 4, 4),
+        ]
+        det_out = head(feats)
+
+        # 1) Positive batch warms up _ema_num_pos
+        pos_boxes = [
+            torch.tensor([[16.0, 16.0, 80.0, 80.0]], dtype=torch.float32),
+            torch.tensor([[20.0, 20.0, 76.0, 76.0]], dtype=torch.float32),
+        ]
+        pos_labels = [torch.tensor([0], dtype=torch.long), torch.tensor([1], dtype=torch.long)]
+        _, logs_pos = det_loss(det_out, head, pos_boxes, pos_labels)
+        ema_after = float(det_loss._ema_num_pos.item())
+        self.assertGreater(logs_pos["det_num_pos"], 10.0)
+        self.assertAlmostEqual(ema_after, logs_pos["det_num_pos"], places=4)
+
+        # 2) All-negative batch uses _ema_num_pos denom (no 10x+ gradient spike vs dividing by 1.0)
+        empty_boxes = [torch.zeros((0, 4), dtype=torch.float32), torch.zeros((0, 4), dtype=torch.float32)]
+        empty_labels = [torch.zeros((0,), dtype=torch.long), torch.zeros((0,), dtype=torch.long)]
+        loss_neg_ema, logs_neg = det_loss(det_out, head, empty_boxes, empty_labels)
+        self.assertEqual(logs_neg["det_num_pos"], 0.0)
+
+        # Compare against a fresh FCOSDetectionLoss whose _ema_num_pos is 0 (denom=batch_size=2)
+        det_loss_cold = FCOSDetectionLoss().train()
+        loss_neg_cold, _ = det_loss_cold(det_out, head, empty_boxes, empty_labels)
+        expected_ratio = float(2.0) / max(ema_after, 2.0)
+        self.assertAlmostEqual(
+            float(loss_neg_ema.item()) / float(loss_neg_cold.item()), expected_ratio, places=4
+        )
+
+        # 3) Trainer with grad_accum_steps=2 calls RPW.observe_step ONCE per optimizer step (not per micro-batch)
+        cfg = load_config(EXP_CONFIG_DIR / "e1_neu_seg_dc_mtnet.yaml")
+        cfg["model"]["pretrained"] = False
+        cfg["model"]["backbone"] = "mobilenet_v3_large"
+        cfg["model"]["adapter"]["rank"] = 16
+        cfg["model"]["heads"]["cls"]["hidden_dim"] = 64
+        cfg["model"]["heads"]["seg"]["fpn_dim"] = 64
+        cfg["model"]["heads"]["det"]["fpn_dim"] = 64
+        cfg["optim"]["weighting"]["anchor_steps"] = 10
+        cfg["train"]["epochs"] = 1
+        cfg["train"]["batch_size"] = 1
+        cfg["train"]["grad_accum_steps"] = 2
+        cfg["train"]["amp"] = False
+        cfg["train"]["use_tensorboard"] = False
+
+        ds = SyntheticMultiTaskDataset(num_samples=4, input_size=(128, 128), seed=42)
+        loader = DataLoader(ds, batch_size=1, shuffle=False, collate_fn=multitask_collate_fn)
+        model = build_mtl_model(cfg)
+        rpw = build_task_weighter(cfg, model.tasks)
+        self.assertIsInstance(rpw, RelativeProgressWeighter)
+        with tempfile.TemporaryDirectory() as tmp:
+            trainer = Trainer(
+                model=model,
+                loss_bundle=build_loss_bundle(cfg, model.tasks),
+                weighter=rpw,
+                rectifier=build_grad_rectifier(cfg, model.tasks),
+                evaluator=build_evaluator(cfg, model.tasks),
+                cfg=cfg,
+                output_dir=Path(tmp) / "accum_rpw",
+                device=torch.device("cpu"),
+            )
+            trainer.train_one_epoch(loader, epoch=0)
+            # 4 micro-batches with grad_accum_steps=2 -> exactly 2 optimizer steps observed for cls & seg
+            self.assertEqual(rpw.anchor_counts["cls"], 2)
+            self.assertEqual(rpw.anchor_counts["seg"], 2)
+
+    def test_multiseed_mcnemar_majority_vote_no_bogus_dice_ci_for_cls_det_and_min_seeds(self) -> None:
+        n = 30
+        with tempfile.TemporaryDirectory() as tmp:
+            out_root = Path(tmp) / "outputs"
+            # Build 3-seed [cls, det] runs for dc_mtnet (ref) & hard_sharing:
+            # - Seed 42 alone: ref and other have IDENTICAL cls_correct (n10=0, n01=0)
+            # - Seeds 3407 & 2026: ref wins on samples 0..14 (so 3-seed majority vote gives n10=15, n01=0!)
+            for exp, m_name, adp, rect in (
+                ("e1_pku_pcb_dc_mtnet", "dc_mtnet", "foda", "lcgr"),
+                ("e1_pku_pcb_hard_sharing", "hard_sharing", "none", "none"),
+            ):
+                for seed in (42, 3407, 2026):
+                    rdir = out_root / exp / f"seed_{seed}"
+                    rdir.mkdir(parents=True, exist_ok=True)
+                    is_ref = exp.endswith("dc_mtnet")
+                    metrics = {
+                        "cls": {"macro_f1": 0.92 if is_ref else 0.80},
+                        "det": {"mAP50": 0.78 if is_ref else 0.70},
+                    }
+                    comp = compute_composite_score(metrics, ["cls", "det"])
+                    (rdir / "test_summary.json").write_text(
+                        json.dumps(
+                            {
+                                "experiment_name": exp,
+                                "dataset": "pku_pcb",
+                                "model_name": m_name,
+                                "backbone": "convnext_tiny",
+                                "adapter_type": adp,
+                                "weighting_method": "rpw" if is_ref else "equal",
+                                "rectifier_method": rect,
+                                "seed": seed,
+                                "tasks": ["cls", "det"],
+                                "det_eval_backend": "pycocotools",
+                                "best_composite_score": comp,
+                                "test_metrics": {**metrics, "composite_score": comp},
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    per_s = []
+                    for i in range(n):
+                        if is_ref:
+                            c_ok = True
+                        else:
+                            # On seed 42, identical to ref; on seeds 3407 & 2026, fails on samples 0..14
+                            c_ok = True if (seed == 42 or i >= 15) else False
+                        per_s.append(
+                            {
+                                "sample_id": f"pcb_{i:03d}",
+                                "cls_correct": c_ok,
+                                "sample_fg_dice": None,
+                                "has_fg_gt": False,
+                                "missed_gt_boxes": 0,
+                            }
+                        )
+                    (rdir / "per_sample_eval.json").write_text(json.dumps(per_s), encoding="utf-8")
+
+            # Add an extra 1-seed exploratory run to verify --min-seeds 3 filtering
+            s1_dir = out_root / "e1_pku_pcb_foda_equal" / "seed_42"
+            s1_dir.mkdir(parents=True, exist_ok=True)
+            (s1_dir / "test_summary.json").write_text(
+                json.dumps(
+                    {
+                        "experiment_name": "e1_pku_pcb_foda_equal",
+                        "dataset": "pku_pcb",
+                        "model_name": "dc_mtnet",
+                        "backbone": "convnext_tiny",
+                        "adapter_type": "foda",
+                        "weighting_method": "equal",
+                        "rectifier_method": "none",
+                        "seed": 42,
+                        "tasks": ["cls", "det"],
+                        "best_composite_score": 0.80,
+                        "test_metrics": {"cls": {"macro_f1": 0.85}, "det": {"mAP50": 0.75}, "composite_score": 0.80},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1) Default min_seeds=1 includes all 3 groups; verify majority-vote McNemar & NO bogus Dice CI
+            agg1 = aggregate_results.aggregate_outputs(
+                outputs_dir=out_root, save_dir=Path(tmp) / "sum1", seeds_filter=[42, 3407, 2026], min_seeds=1
+            )
+            self.assertEqual(agg1["num_groups"], 3)
+            hs_g = next(g for g in agg1["groups"] if g["experiment_name"] == "e1_pku_pcb_hard_sharing")
+            s_sig = hs_g["sample_significance_vs_ref"]
+            self.assertIsNotNone(s_sig)
+            self.assertIsNone(s_sig["seg_fg_dice"])  # NO bogus Dice CI when seg task is absent!
+            self.assertEqual(s_sig["cls_correct"]["n10"], 15)
+            self.assertEqual(s_sig["cls_correct"]["n01"], 0)
+            self.assertLess(s_sig["cls_correct"]["p_mcnemar"], 0.01)
+            self.assertEqual(s_sig["cls_correct"]["sig_dir"], "+**")
+
+            # 2) min_seeds=3 cleanly filters out the 1-seed run
+            agg3 = aggregate_results.aggregate_outputs(
+                outputs_dir=out_root, save_dir=Path(tmp) / "sum3", seeds_filter=[42, 3407, 2026], min_seeds=3
+            )
+            self.assertEqual(agg3["num_groups"], 2)
+            names3 = {g["experiment_name"] for g in agg3["groups"]}
+            self.assertNotIn("e1_pku_pcb_foda_equal", names3)
+
+    def test_simam_fp16_large_magnitude_no_nan_inf(self) -> None:
+        from models.baselines.attentions import SimAMBlock
+
+        block = SimAMBlock()
+        devices = [torch.device("cpu")]
+        if torch.cuda.is_available():
+            devices.append(torch.device("cuda"))
+        for dev in devices:
+            x = (torch.randn(2, 32, 32, 32, device=dev) * 1e3).to(dtype=torch.float16)
+            out = block(x)
+            self.assertEqual(out.dtype, torch.float16)
+            self.assertTrue(bool(torch.isfinite(out).all()), f"SimAM produced NaN/Inf in FP16 on {dev}!")
+
+    def test_resume_preserves_dataloader_generator_shuffle_order_no_epoch0_replay(self) -> None:
+        from utils.seed import make_generator, seed_everything
+
+        cfg = load_config(EXP_CONFIG_DIR / "e1_stl_cls.yaml")
+        cfg["model"]["pretrained"] = False
+        cfg["model"]["backbone"] = "mobilenet_v3_large"
+        cfg["model"]["heads"]["cls"]["hidden_dim"] = 32
+        cfg["train"]["batch_size"] = 4
+        cfg["train"]["grad_accum_steps"] = 1
+        cfg["train"]["amp"] = False
+        cfg["train"]["use_tensorboard"] = False
+
+        ds = SyntheticMultiTaskDataset(num_samples=16, input_size=(64, 64), seed=42)
+
+        class _OrderTrackingTrainer(Trainer):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.epoch_sample_orders: list[list[str]] = []
+
+            def train_one_epoch(self, train_loader: DataLoader, epoch: int):
+                order: list[str] = []
+                orig_move = self._move_batch_to_device
+
+                def _spy_move(batch):
+                    order.extend(m["sample_id"] for m in batch.get("meta", []))
+                    return orig_move(batch)
+
+                self._move_batch_to_device = _spy_move  # type: ignore[assignment]
+                try:
+                    res = super().train_one_epoch(train_loader, epoch)
+                finally:
+                    self._move_batch_to_device = orig_move  # type: ignore[assignment]
+                self.epoch_sample_orders.append(order)
+                return res
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Run A: Uninterrupted 2 epochs
+            seed_everything(42)
+            cfg_a = {**cfg, "train": {**cfg["train"], "epochs": 2}}
+            m_a = build_mtl_model(cfg_a)
+            loader_a = DataLoader(
+                ds, batch_size=4, shuffle=True, collate_fn=multitask_collate_fn, generator=make_generator(42)
+            )
+            t_a = _OrderTrackingTrainer(
+                model=m_a,
+                loss_bundle=build_loss_bundle(cfg_a, m_a.tasks),
+                weighter=build_task_weighter(cfg_a, m_a.tasks),
+                rectifier=build_grad_rectifier(cfg_a, m_a.tasks),
+                evaluator=build_evaluator(cfg_a, m_a.tasks),
+                cfg=cfg_a,
+                output_dir=Path(tmp) / "run_a",
+                device=torch.device("cpu"),
+            )
+            t_a.fit(loader_a)
+            self.assertEqual(len(t_a.epoch_sample_orders), 2)
+            self.assertNotEqual(t_a.epoch_sample_orders[0], t_a.epoch_sample_orders[1])
+
+            # Run B1: Train Epoch 0 -> save last.pth (containing dataloader_generator_state)
+            seed_everything(42)
+            cfg_b1 = {**cfg, "train": {**cfg["train"], "epochs": 1}}
+            m_b1 = build_mtl_model(cfg_b1)
+            loader_b1 = DataLoader(
+                ds, batch_size=4, shuffle=True, collate_fn=multitask_collate_fn, generator=make_generator(42)
+            )
+            run_b_dir = Path(tmp) / "run_b"
+            t_b1 = _OrderTrackingTrainer(
+                model=m_b1,
+                loss_bundle=build_loss_bundle(cfg_b1, m_b1.tasks),
+                weighter=build_task_weighter(cfg_b1, m_b1.tasks),
+                rectifier=build_grad_rectifier(cfg_b1, m_b1.tasks),
+                evaluator=build_evaluator(cfg_b1, m_b1.tasks),
+                cfg=cfg_b1,
+                output_dir=run_b_dir,
+                device=torch.device("cpu"),
+            )
+            t_b1.fit(loader_b1)
+
+            # Run B2: Fresh DataLoader seeded at 42 -> resume from last.pth -> Epoch 1 must NOT replay Epoch 0!
+            seed_everything(42)
+            cfg_b2 = {**cfg, "train": {**cfg["train"], "epochs": 2}}
+            m_b2 = build_mtl_model(cfg_b2)
+            loader_b2 = DataLoader(
+                ds, batch_size=4, shuffle=True, collate_fn=multitask_collate_fn, generator=make_generator(42)
+            )
+            t_b2 = _OrderTrackingTrainer(
+                model=m_b2,
+                loss_bundle=build_loss_bundle(cfg_b2, m_b2.tasks),
+                weighter=build_task_weighter(cfg_b2, m_b2.tasks),
+                rectifier=build_grad_rectifier(cfg_b2, m_b2.tasks),
+                evaluator=build_evaluator(cfg_b2, m_b2.tasks),
+                cfg=cfg_b2,
+                output_dir=run_b_dir,
+                device=torch.device("cpu"),
+            )
+            t_b2.fit(loader_b2, resume_path=run_b_dir / "last.pth")
+
+            self.assertEqual(t_b1.epoch_sample_orders[0], t_a.epoch_sample_orders[0])
+            self.assertEqual(len(t_b2.epoch_sample_orders), 1)
+            self.assertEqual(t_b2.epoch_sample_orders[0], t_a.epoch_sample_orders[1])
+            self.assertNotEqual(t_b2.epoch_sample_orders[0], t_b1.epoch_sample_orders[0])
 
 
 if __name__ == "__main__":

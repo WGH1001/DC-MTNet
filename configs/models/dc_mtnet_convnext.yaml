@@ -6,7 +6,7 @@ model:
   tasks: ["cls", "seg", "det"]
   adapter:
     type: "foda"                     # foda | none
-    rank: 32                         # Low-rank r_s = min(rank, max(C_s//2, 8))
+    rank: 32                         # Capacity-safe r_s = min(rank, max(((C_s//num_tasks)//4)*4, 4)); 3-task FODA+GCTI = 1.43% (< 5%)
     strip_kernels: [11, 11, 7, 5]
     use_haar: true
     use_strip: true

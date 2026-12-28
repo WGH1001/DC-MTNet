@@ -172,13 +172,15 @@ class Evaluator:
                         "sample_id": metas[i].get("sample_id", f"sample_{len(per_sample_records)}"),
                         "image_rel_path": metas[i].get("image_rel_path", ""),
                         "cls_correct": cls_correct_batch[i] if cls_correct_batch is not None else None,
-                        "sample_fg_dice": 1.0,
+                        "has_fg_gt": False,
+                        "sample_fg_dice": None,
                         "missed_gt_boxes": 0,
                         "num_gt_boxes": int(batch["det_boxes"][i].shape[0]),
                         "num_pred_boxes": 0,
                     }
                     if seg_preds_np is not None and gt_masks_np is not None:
                         gt_m = (gt_masks_np[i] > 0).astype(np.int64) if self.num_seg_classes == 1 else gt_masks_np[i]
+                        rec["has_fg_gt"] = bool((gt_m > 0).any())
                         rec["sample_fg_dice"] = compute_sample_fg_dice(
                             seg_preds_np[i], gt_m, self.num_seg_classes
                         )
@@ -469,13 +471,15 @@ class Evaluator:
                         "sample_id": metas[i].get("sample_id", f"sample_{len(per_sample_records)}"),
                         "image_rel_path": metas[i].get("image_rel_path", ""),
                         "cls_correct": c_ok,
-                        "sample_fg_dice": 1.0,
+                        "has_fg_gt": False,
+                        "sample_fg_dice": None,
                         "missed_gt_boxes": 0,
                         "num_gt_boxes": int(batch["det_boxes"][i].shape[0]),
                         "num_pred_boxes": 0,
                     }
                     if gt_masks_np is not None:
                         gt_m = (gt_masks_np[i] > 0).astype(np.int64) if self.num_seg_classes == 1 else gt_masks_np[i]
+                        rec["has_fg_gt"] = bool((gt_m > 0).any())
                         rec["sample_fg_dice"] = compute_sample_fg_dice(
                             seg_preds_np[i], gt_m, self.num_seg_classes
                         )

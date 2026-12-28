@@ -14,21 +14,28 @@ def compute_sample_fg_dice(
     gt_mask: np.ndarray,
     num_classes: int,
 ) -> float:
-    """Compute per-sample foreground Dice in [0, 1] for Failure Cases ranking."""
+    """Compute micro-averaged per-sample foreground Dice across all foreground classes in [0, 1].
+
+    Micro-averaging over foreground classes avoids the -50% cliff caused by a single-pixel
+    false positive on an absent foreground class. Returns 1.0 when both GT and pred have
+    zero foreground pixels.
+    """
     c_eff = 2 if num_classes == 1 else int(num_classes)
-    dices: List[float] = []
+    inter = 0
+    denom = 0
     for c in range(1, c_eff):
         p = pred_mask == c
         g = gt_mask == c
-        denom = int(p.sum()) + int(g.sum())
-        if denom == 0:
+        p_sum = int(p.sum())
+        g_sum = int(g.sum())
+        if p_sum == 0 and g_sum == 0:
             continue
-        inter = int(np.logical_and(p, g).sum())
-        dices.append((2.0 * inter) / float(denom))
-    if not dices:
+        inter += int(np.logical_and(p, g).sum())
+        denom += p_sum + g_sum
+    if denom == 0:
         # Both GT and pred have zero foreground pixels -> exact true-negative match
         return 1.0
-    return float(np.mean(dices))
+    return float((2.0 * inter) / float(denom))
 
 
 class SegmentationMeter:

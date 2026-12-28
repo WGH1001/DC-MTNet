@@ -6,7 +6,7 @@ model:
   tasks: ["cls", "seg", "det"]
   adapter:
     type: "foda"
-    rank: 32                         # 3-task FODA + GCTI ratio = 1.51% (< 5%)
+    rank: 32                         # 3-task FODA + GCTI ratio = 1.44% (< 5%)
     strip_kernels: [11, 11, 7, 5]
     use_haar: true
     use_strip: true

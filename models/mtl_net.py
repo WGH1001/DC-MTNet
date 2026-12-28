@@ -75,8 +75,7 @@ class DCMTNet(nn.Module):
         self.heads = nn.ModuleDict()
         if "cls" in self.tasks:
             self.heads["cls"] = ClsHead(
-                in_channels_s3=channels[2],
-                in_channels_s4=channels[3],
+                in_channels=channels,
                 num_classes=num_cls_classes,
                 hidden_dim=cls_hidden_dim,
                 dropout=cls_dropout,

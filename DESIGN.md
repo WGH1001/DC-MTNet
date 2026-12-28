@@ -18,7 +18,7 @@
 | §三(二)3 注意力边界 | 低对比度、高噪声、长尾分布下，外挂通用注意力（SE [23]、ECA [24]、CBAM [25]）易出现背景误聚焦与跨种子波动；轻量化网络末端外挂易与原生机制冲突 [16, 17]。 | 弃用旧 CBAM，改用频域（2D Haar DWT）+ 方向（Strip DWConv）物理特化的低秩适配器 **FODA**，并在消融中正面对比 SE/ECA/CBAM/CA/SimAM。 |
 | §三(三)2 现代评测规范 | $\text{Accuracy}=f(A,T,N)$ [5]；不同随机种子存在明显波动 [36]；固定划分防泄露、多种子 `Mean ± Std`、独立测试复核是基本规范。 | 排序后固定种子分层划分并固化为 `data/splits/*.json`；全实验统一现代训练配方（AdamW [34] + Cosine + AMP）与 3 种子统计显著性检验。 |
 | §三(五)1 负迁移与梯度冲突 | Standley [44]、Yu [45]、Vandenhende [46] 指出：异构任务硬共享骨干会因共享参数梯度夹角 $>90^\circ$（内积为负）与幅值悬殊触发**梯度冲突**与**负迁移**。 | 提出**分层冲突感知梯度矫正（Layer-wise Conflict-Aware Rectification）**并内建 Stage 1–4 梯度余弦曲线与冲突率诊断工具。 |
-| §三(五)2–3 优化与解耦主线 | 软共享（Cross-stitch [50]、MTAN [49]）参数与访存随任务数线性膨胀，不利于边缘部署；轻量适配器（Residual Adapters [51]、Polyhistor [52]）兼顾特异性表征解耦与参数量控制；动态权重与梯度手术（UW [47]、GradNorm [48]、DWA [49]、PCGrad [45]）可在优化层缓解冲突。 | 双创新咬合：**架构层**基于低秩适配器 + 显式正交正则化 $\mathcal{L}_{\text{orth}}$ + 门控交互；**优化层**基于分层幅值保持投影 + 不确定性-难易度动态加权；基线完整覆盖上述全部第三章代表方法。 |
+| §三(五)2–3 优化与解耦主线 | 软共享（Cross-stitch [50]、MTAN [49]）参数与访存随任务数线性膨胀，不利于边缘部署；轻量适配器（Residual Adapters [51]、Polyhistor [52]）兼顾特异性表征解耦与参数量控制；动态权重与梯度手术（UW [47]、GradNorm [48]、DWA [49]、PCGrad [45]）可在优化层缓解冲突。 | 双创新咬合：**架构层**基于三任务非对称低秩适配器 + 显式互正交/类内正交正则化 $\mathcal{L}_{\text{orth}}$ + 门控交互；**优化层**基于分层幅值保持投影（LCGR）+ 相对进度动态加权（RPW）；基线完整覆盖上述全部第三章代表方法。 |
 
 ### 1.2 双核心创新点的统一命名与术语规范
 
@@ -47,7 +47,7 @@ flowchart TD
     AD_CLS & AD_SEG & AD_DET --> ORTH["Subspace Orthogonality L_orth (Adapter-Only, Zero Backbone Grad)\nInter-Task (1/r_s)||W_i^T W_j||_F^2 + Intra-Task (1/r_s)||W_i^T W_i - I||_F^2"]
     AD_CLS & AD_SEG & AD_DET --> GCTI["Low-Rank Gated Cross-Task Interaction (GCTI)\nZero-init residual cross-task gating"]
 
-    GCTI --> H_CLS["ClsHead (S3+S4 Pooled)\nOutputs: cls_logits (B, K_cls)"]
+    GCTI --> H_CLS["ClsHead (S1-S4 Multi-Scale Pooled)\nOutputs: cls_logits (B, K_cls)"]
     GCTI --> H_SEG["SegFPNHead (S1-S4 FPN)\nOutputs: seg_logits (B, C_seg, H, W)"]
     GCTI --> H_DET["FCOSLiteHead (P2-P5 Anchor-Free)\nOutputs: det_cls / det_reg / det_ctr"]
 
@@ -77,7 +77,7 @@ model:
       use_mask_guided_assign: false  # E1 主对比默认 false（纯标准 Center-Sampling 保证公平）；E2 消融开启；无掩码集自动强制 false
 ```
 
-- **单任务（`len(tasks) == 1`）**：自动跳过 $\mathcal{L}_{\text{orth}}$、GCTI、LCGR 与 UDW，仅激活该任务对应的适配器（或 `type: none` 退化为纯 STL 基线）与任务头，保证零多余参数和零无效反向传播。
+- **单任务（`len(tasks) == 1`）**：自动跳过 $\mathcal{L}_{\text{orth}}$、GCTI、LCGR 与 RPW，仅激活该任务对应的适配器（或 `type: none` 退化为纯 STL 基线）与任务头，保证零多余参数和零无效反向传播。
 - **双/三任务（`len(tasks) >= 2`）**：按 `tasks` 列表动态实例化对应任务适配器、两两门控通道与任务头，损失、指标与梯度矫正器均按活跃任务键名自动遍历。
 
 ---
@@ -159,13 +159,16 @@ $$G_{j \to t}^{(s)} = \sigma\!\left(\text{Conv}_{1\times 1}\!\big([u_t^{(s)}, u_
 $$\tilde{u}_t^{(s)} = u_t^{(s)} + \sum_{j \in \mathcal{T},\, j \neq t} \alpha_{j \to t}^{(s)} \cdot \left(G_{j \to t}^{(s)} \odot u_j^{(s)}\right), \qquad \hat{F}_t^{(s)} = F^{(s)} + \gamma_t^{(s)} \cdot W_{\text{up}, t}^{(s)}\!\left(\tilde{u}_t^{(s)}\right)$$
 其中可学习门控强度标量 $\alpha_{j \to t}^{(s)}$ 初始化为 `0.0`，训练初期平稳启动，并可在实验中可视化各任务间的学习门控权重。
 
-#### （6）参数开销精确预算（4 骨干 × 3 任务全开，严格 `< 5%` 红线）
+#### （6）参数开销精确预算（4 骨干 × 3 任务非对称 FODA + GCTI 实测，严格 `< 5%` 红线）
 
-| 配置（低秩维 $r$） | 单任务 FODA 约增参数 | 3 任务适配器 + GCTI 总增参数 | 占骨干参数比例 |
-| :---: | :---: | :---: | :---: |
-| `r = 16` | ~0.06 M | ~0.20 M | **0.72%** |
-| **`r = 32`（默认）** | **~0.14 M** | **~0.46 M** | **1.65%**（远低于 5% 红线） |
-| `r = 64` | ~0.35 M | ~1.18 M | **4.24%** |
+| 骨干网络与配置（经通道安全钳位 $r_s$） | 各阶段实际秩 `[r1, r2, r3, r4]` | 骨干参数量 | 3 任务非对称 FODA + GCTI 增参 | 占骨干参数比例 |
+| :--- | :---: | :---: | :---: | :---: |
+| **`ConvNeXt-Tiny`（`r=16`）** | `[16, 16, 16, 16]` | 27.82 M | 171.0 K | **0.61%** |
+| **`ConvNeXt-Tiny`（`r=32`，默认）** | `[32, 32, 32, 32]` | 27.82 M | **397.3 K** | **1.43%**（远低于 5% 红线） |
+| **`ConvNeXt-Tiny`（`r=64`）** | `[32, 64, 64, 64]` | 27.82 M | 911.6 K | **3.28%** |
+| **`Swin-Tiny`（`r=32`）** | `[32, 32, 32, 32]` | 27.52 M | 397.3 K | **1.44%** |
+| **`ResNet34`（`r=32`）** | `[20, 32, 32, 32]` | 21.28 M | 282.7 K | **1.33%** |
+| **`MobileNetV3-Large`（`r=16`）** | `[8, 12, 16, 16]` | 2.97 M | 130.7 K | **4.40%** |
 
 ---
 
@@ -173,13 +176,13 @@ $$\tilde{u}_t^{(s)} = u_t^{(s)} + \sum_{j \in \mathcal{T},\, j \neq t} \alpha_{j
 
 #### （1）图像级分类头：`ClsHead`
 
-接收分类支路深层解耦特征 $\hat{F}_{\text{cls}}^{(3)}, \hat{F}_{\text{cls}}^{(4)}$（融合中高层语义兼顾小缺陷检出）：
-- `p3 = GAP(F_cls_3) -> (B, C3)`，`p4 = GAP(F_cls_4) -> (B, C4)`
-- 拼接 `p = [p3, p4] -> (B, C3 + C4)` → `LayerNorm` → `Linear(C3 + C4, 256)` + `GELU` + `Dropout(0.2)` → `Linear(256, K_cls)`
+接收分类支路**全部 4 阶段**解耦特征 $[\hat{F}_{\text{cls}}^{(1)}, \hat{F}_{\text{cls}}^{(2)}, \hat{F}_{\text{cls}}^{(3)}, \hat{F}_{\text{cls}}^{(4)}]$（融合浅层微裂纹线索与深层高层语义，同时确保 Stage 1–2 的分类适配器与 GCTI 门控参数全链路获得有效梯度、零死参数）：
+- 逐阶段全局平均池化：`p_s = GAP(F_cls_s) -> (B, C_s)`（$s \in \{1, 2, 3, 4\}$）
+- 拼接 `p = [p1, p2, p3, p4] -> (B, C1 + C2 + C3 + C4)` → `LayerNorm` → `Linear(sum(C_s), 256)` + `GELU` + `Dropout(0.2)` → `Linear(256, K_cls)`
 - **输出**：`cls_logits: (B, K_cls)`
   - 单标签多分类（Magnetic-Tile 6 类、PKU-Market-PCB 6 类）：`K_cls = 6`（Softmax + CE / Label Smoothing `0.05`）
-  - 二分类（KolektorSDD2）：`K_cls = 1`（Sigmoid + `BCEWithLogitsLoss(pos_weight)`）
-  - 多标签分类（NEU-Seg 3 类并存、Severstal Steel 4 类并存）：`K_cls = 3` 或 `4`（Sigmoid + `BCEWithLogitsLoss`）
+  - 二分类（KolektorSDD2）：`K_cls = 1`（Sigmoid + `BCEWithLogitsLoss`，按未平滑原标签构造正样本加权 `sample_w` 并配合 `binary_label_smoothing=0.02`）
+  - 多标签分类（NEU-Seg 3 类并存、Severstal Steel 4 类并存）：`K_cls = 3` 或 `4`（Sigmoid + `BCEWithLogitsLoss`，按未平滑原标签构造 `sample_w` 并配合 `binary_label_smoothing=0.02`）
 
 #### （2）像素级语义分割解码头：`SegFPNHead`
 
@@ -220,23 +223,23 @@ $$\tilde{u}_t^{(s)} = u_t^{(s)} + \sum_{j \in \mathcal{T},\, j \neq t} \alpha_{j
 
 | 任务 | 损失公式 | 工业痛点针对性 |
 | :--- | :--- | :--- |
-| **分类（`cls`）** | 单标签：$\mathcal{L}_{\text{cls}} = \text{CrossEntropy}(\text{label\_smoothing}=0.05)$<br>二分类/多标签：$\mathcal{L}_{\text{cls}} = \text{BCEWithLogits}(\text{pos\_weight},\;\text{binary\_label\_smoothing}=0.02)$ | 缓解 KolektorSDD2（1:9）、Severstal（Class 2 达 1:50，配 `[3.6, 7.0, 1.2, 3.8]`）不平衡与过拟合饱和 |
+| **分类（`cls`）** | 单标签：$\mathcal{L}_{\text{cls}} = \text{CrossEntropy}(\text{label\_smoothing}=0.05)$<br>二分类/多标签：先按原始未平滑标签构造 $w_i = \mathbb{I}(y_i>0.5)\cdot w_+ + \mathbb{I}(y_i\le 0.5)$，再对平滑目标 $\tilde{y}_i=(1-\epsilon)y_i + 0.5\epsilon$（$\epsilon=0.02$）算 $\text{BCEWithLogits}(\text{weight}=w_i)$ | 缓解 KolektorSDD2（1:9）、Severstal（Class 2 达 1:50，配 `[3.6, 7.0, 1.2, 3.8]`）不平衡与过拟合饱和，且彻底消除 `pos_weight` 对负样本平滑项的耦合偏移 |
 | **分割（`seg`）** | $\mathcal{L}_{\text{seg}} = \mathcal{L}_{\text{Focal}}(\gamma=2.0) + \mathcal{L}_{\text{SoftDice}}(\text{smooth}=1.0)$ | 解决缺陷前景像素占比 $<1\%$ 时 CE 被海量背景淹没的问题 |
-| **检测（`det`）** | $\mathcal{L}_{\text{det}} = \frac{1}{N_{\text{pos}}}\Big(\sum \mathcal{L}_{\text{Focal}}(\text{cls}) + \sum_{\text{pos}} \mathcal{L}_{\text{CIoU}}(\text{reg}) + \sum_{\text{pos}} \mathcal{L}_{\text{BCE}}(\text{ctr})\Big)$ | Focal 抑制海量负网格；CIoU 对细长划痕的长宽比回归更稳定 |
+| **检测（`det`）** | $\mathcal{L}_{\text{det}} = \frac{1}{N_{\text{denom}}}\sum \mathcal{L}_{\text{Focal}}(\text{cls}) + \frac{\sum_{\text{pos}} c_i^* \mathcal{L}_{\text{CIoU}}(\text{reg})}{\sum_{\text{pos}} c_i^*} + \frac{1}{N_{\text{pos}}}\sum_{\text{pos}} \mathcal{L}_{\text{BCE}}(\text{ctr})$<br>（$N_{\text{pos}}>0$ 时 $N_{\text{denom}}=N_{\text{pos}}$ 并更新滑动均值 `_ema_num_pos`；全负 Batch $N_{\text{pos}}=0$ 时回归与中心度为带图零张量，且 $N_{\text{denom}}=\max(\text{EMA}(N_{\text{pos}}), B, 1)$） | Focal 抑制海量负网格；中心度加权 CIoU 稳定细长划痕长宽比回归；`_ema_num_pos` 分母消除全负 Batch 背景梯度跳变 |
 | **解耦正则** | $\lambda_{\text{orth}} \cdot \mathcal{L}_{\text{orth}}$（默认 $\lambda_{\text{orth}} = 0.05$，含跨任务互正交+类内列正交） | 强制跨任务适配器子空间正交且防止 1D 秩坍缩 |
 
 ### 4.2 相对进度动态任务加权（`RPW`, `optim/task_weighting.py`）
 
 工业多任务中，分类往往 10–15 轮即饱和/过拟合，而小目标分割/检测收敛慢得多。原 Kendall 同方差不确定性加权（`UW`）在稳态 $e^{s_t^*}=\mathcal{L}_t$ 时会赋予低损失/过拟合任务极高的反向权重 $w_t \propto 1/\mathcal{L}_t$，与“抑制易任务过拟合、向难任务倾斜”的工业诉求背道而驰。为此，Phase 5 将默认加权器重构为 **`RelativeProgressWeighter`（`method: "rpw"`，兼容保留 `uw` 作为反面对照基线）**：
 
-1. **初始正样本尺度锚定（$\bar{\mathcal{L}}_t^{(0)}$）**：收集每个任务前 8 个有效步（若存在 `det` 任务，仅在 `det_num_pos > 0` 的前景正样本步计入，杜绝 KolektorSDD2/Severstal 全负 Batch 污染锚点）的原始损失均值锁定为 $\bar{\mathcal{L}}_t^{(0)}$；锚定完成前保持等权 $w_t = 1.0$。
-2. **归一化剩余损失 EMA**：锚定完成后，每个 Epoch 结束计算各任务相对初始尺度的剩余损失比并做 EMA 平滑：
-   $$d_t(e) = \text{EMA}\!\left(\frac{\bar{\mathcal{L}}_t(e-1)}{\bar{\mathcal{L}}_t^{(0)} + \epsilon}\right)$$
+1. **步边界防溢出与分任务同分布采样**：在每个累积窗口优化器更新边界（`is_step_boundary` 且未发生 FP16 溢出跳过，即 `new_scale >= prev_scale` 或未启用 `GradScaler`），向 `RPW.observe_step` 传入当前累积窗口平均原始损失 $\bar{\mathcal{L}}_t^{\text{win}}$ 与窗口累计正样本数 `win_det_pos`。当 `"det"` 激活且 `win_det_pos <= 0`（全负窗口）时**仅跳过 `t == "det"`**，保证 `"cls"` 与 `"seg"` 始终在全样本分布上统计，而 `"det"` 严格在正样本分布上对齐分子与分母。
+2. **初始尺度锚定（$\bar{\mathcal{L}}_t^{(0)}$）与同分布轮均统计**：每个任务收集前 `anchor_steps=8` 个有效步的均值锁定为 $\bar{\mathcal{L}}_t^{(0)}$（锚定完成前保持等权 $w_t = 1.0$）；同时维护每轮同分布累加器 `epoch_valid_sums` / `epoch_valid_counts`，Epoch 末优先取 $\bar{\mathcal{L}}_t^{\text{valid}}(e-1) = \text{epoch\_valid\_sums}[t] / \text{epoch\_valid\_counts}[t]$（用完清零）计算归一化剩余损失 EMA：
+   $$d_t(e) = \text{EMA}\!\left(\frac{\bar{\mathcal{L}}_t^{\text{valid}}(e-1)}{\bar{\mathcal{L}}_t^{(0)} + \epsilon}\right)$$
    饱和/过拟合任务（$d_t \to 0$）权重自然衰减，而收敛较慢的难任务（$d_t$ 较大）自动获得更高梯度比重。
 3. **钳位重归一化权重与总目标**：
    $$w_t(e) \propto (d_t(e) + \epsilon)^\gamma \quad (\gamma = 1.0), \qquad w_t(e) \in [0.25, 2.0], \qquad \sum_{t \in \mathcal{T}} w_t(e) = |\mathcal{T}|$$
    $$\mathcal{L}_{\text{RPW}} = \sum_{t \in \mathcal{T}} w_t(e) \cdot \mathcal{L}_t, \qquad \mathcal{L}_{\text{total}} = \mathcal{L}_{\text{RPW}} + \lambda_{\text{orth}} \mathcal{L}_{\text{orth}}$$
-   锚点缓冲（`init_losses`、`anchor_sums`、`anchor_counts`、`ema_losses`）完整纳入 `state_dict()` 额外状态，保证 `--resume` 100% 无损续训。
+   完整状态字段（`init_losses`、`anchor_sums`、`anchor_counts`、`epoch_valid_sums`、`epoch_valid_counts`、`ema_losses`）均通过 `get_extra_state()`/`set_extra_state()` 写入 `state_dict()`，保证 `--resume` 100% 无损续训。
 
 ### 4.3 分层冲突感知幅值保持梯度矫正（`optim/grad_rectifier.py`）
 
@@ -248,7 +251,7 @@ $$\tilde{u}_t^{(s)} = u_t^{(s)} + \sum_{j \in \mathcal{T},\, j \neq t} \alpha_{j
 2. **逐任务共享梯度采集（兼容 `grad_accum_steps` 梯度累积）**：
    - 支持配置 `train.grad_accum_steps >= 1`（例如 Severstal `256×1024` 宽幅图在 24 GB 显存下使用 `batch_size=4, grad_accum_steps=4` 等效 `BS=16`）。
    - 在每个 micro-batch 上将任务损失除以 `grad_accum_steps`，分别执行 `scaler.scale(L_tilde_t / accum).backward(retain_graph=(idx < len(tasks) - 1))`（仅前 $|\mathcal{T}|-1$ 个任务保留计算图，最后一个任务立即释放激活图以节省显存）：
-     - 任务专属非共享参数（适配器、GCTI、任务头、$s_t$）的梯度直接跨 micro-batch 原地累加；
+     - 任务专属非共享参数（适配器、GCTI、任务头；若启用 UW 基线另含 $s_t$）的梯度直接跨 micro-batch 原地累加；
      - 共享骨干 4 个 Stage 的每任务梯度在缓冲区 `accum_stage_grads[t][s]`（`float32`）中按任务分别累加，随后清零骨干 `.grad`；
    - 对纯适配器正则项 $\lambda_{\text{orth}}\mathcal{L}_{\text{orth}}$（仅涉及 $W_{\text{up}, t}^{(s)}$）单独 `backward()`，**零梯度传入共享骨干**；
    - 仅当抵达累积边界（`micro_step % grad_accum_steps == 0`）时，对完整的等效大批量任务梯度 `accum_stage_grads[t][s]` 执行下述逐 Stage 冲突检测、投影与幅值保持缩放并写回共享骨干 `.grad`，既不放大显存峰值，又保证投影统计的梯度信噪比与真实大 Batch 一致。
@@ -306,7 +309,7 @@ $$\tilde{u}_t^{(s)} = u_t^{(s)} + \sum_{j \in \mathcal{T},\, j \neq t} \alpha_{j
    - 对同一类别 $c$ 的候选框，若两框满足**边缘扩张间距 $\le d_{\text{merge}}$**（默认 `4 px`）或 **包含比 $\frac{\text{Area}(B_a \cap B_b)}{\min(\text{Area}(B_a), \text{Area}(B_b))} > 0.70$**，合并为其最小并集外接框（防止环形缺陷或同条断裂划痕拆成多个重叠碎片框）。
 6. **边界钳位与三任务严格一致性校验**：
    - 输出格式 `[x1, y1, x2, y2]`（`0 <= x1 < x2 <= W_0`，`0 <= y1 < y2 <= H_0`）。
-   - **图像级标签同步规则**：对于由 Mask 派生分类标签的数据集，类别 $c$ 在图像级标签中为正 **当且仅当** 该类别在原 Mask 中存在有效前景（单标签多类按最大有效面积或数据集目录主类确定；Severstal 多标签按该类有效前景面积 $\ge \text{min\_area\_px}$ 判定；训练期数据增强若执行随机裁剪导致某类前景被裁空，实时同步更新当前样本的 `cls_label` 与 `boxes`，杜绝“图里无缺陷却标有缺陷”的伪监督）。
+   - **图像级标签同步规则**：对于由 Mask 派生分类标签的数据集，离线划分生成与训练期增强同步均调用 `derive_cls_label_from_mask(..., min_area_px=1)`——类别 $c$ 在图像级真值标签中为正 **当且仅当** 该类别在 Mask 中存在至少 1 个前景像素（单标签多类按最大前景面积或数据集目录主类确定，确保任何真实微缺陷均不漏标；而检测框提取继续采用数据集各自的 `morph_cfg.min_area_px` 过滤孤立噪点框；若训练期随机裁剪导致某类前景完全被裁空，实时同步更新当前样本的 `cls_label` 与 `boxes`，杜绝“图里无缺陷却标有缺陷”的伪监督）。
 
 ---
 
@@ -316,12 +319,12 @@ $$\tilde{u}_t^{(s)} = u_t^{(s)} + \sum_{j \in \mathcal{T},\, j \neq t} \alpha_{j
 
 | 维度 | 核心指标 | 计算规范 |
 | :--- | :--- | :--- |
-| **分类（`cls`）** | `Acc`、`Macro-F1`、`ROC-AUC`（二分类另报 `AP / FNR@99%Recall`） | `scikit-learn` 宏平均，零除置 0 |
+| **分类（`cls`）** | `Acc`、`Macro-F1`、`ROC-AUC`（二分类另报 `AP / FPR@99%Recall`） | `scikit-learn` 宏平均，零除置 0 |
 | **分割（`seg`）** | `mIoU`、`Macro-Dice`（另报前景 `fg-IoU` 防止背景虚高） | 全测试集累积混淆矩阵计算（Global mIoU / Dice，非按图均值虚高法） |
 | **检测（`det`）** | `mAP@50`、`mAP@50:95`、`AR@100` | 标准 COCO 协议（`pycocotools` / `torchmetrics`） |
 | **多任务总增益** | **$\Delta_m$（Multi-Task Performance Gain）** [46] | $\Delta_m = \frac{1}{|\mathcal{T}|} \sum_{t \in \mathcal{T}} \frac{M_{\text{MTL}, t} - M_{\text{STL}, t}}{M_{\text{STL}, t}} \times 100\%$（正值直接证明消除负迁移并超越单任务！） |
 | **部署效率** | `Params (M)`、`FLOPs (G)`、`Peak VRAM (MB)`、`FPS (Batch=1)` | FLOPs 统一以 **`fvcore`（`FlopCountAnalysis`）** 为唯一主基准；同一张 GPU 上热身 50 次后测 200 次 `torch.cuda.synchronize()` 真实单图延迟 |
-| **统计显著性** | 多种子 `Mean ± Std`（3 种子 `[42, 3407, 2026]`）+ **测试集样本级配对 Wilcoxon（逐图 `fg-Dice`）、McNemar 检验（逐图分类正误）与 1,000 次 Bootstrap 95% CI** | 废弃 3 种子标量 Wilcoxon（$n=3$ 时 $p_{\min}=0.25$ 永不显著），改由轻量 `per_sample_eval.json` 严格对齐全测试集样本执行统计检验，标注 $p < 0.05\,(^{*})$ 与 $p < 0.01\,(^{**})$ |
+| **统计显著性** | 多种子 `Mean ± Std`（3 种子 `[42, 3407, 2026]`）+ **测试集样本级配对 Wilcoxon（逐图微平均前景 `fg-Dice`，仅在 `has_fg_gt=True` 真实缺陷图上计算防正常图稀释）、McNemar 检验（逐图分类正误经多种子多数投票）与 1,000 次 Bootstrap 95% CI** | 废弃 3 种子标量 Wilcoxon（$n=3$ 时 $p_{\min}=0.25$ 永不显著），改由轻量 `per_sample_eval.json` 严格对齐全测试集样本执行统计检验，标注 $p < 0.05\,(^{*})$ 与 $p < 0.01\,(^{**})$ |
 
 ### 6.2 机理量化与可视化诊断模块（`engine/diagnostics.py`）
 
@@ -329,7 +332,7 @@ $$\tilde{u}_t^{(s)} = u_t^{(s)} + \sum_{j \in \mathcal{T},\, j \neq t} \alpha_{j
 2. **表征解耦定量指标（严格同口径 CKA 矩阵，Phase 5 修正）**：在测试集上统一抽取**实际送入各任务头的最终特征 $\hat{F}_t^{(s)} = F^{(s)} + \Delta F_t^{(s)}$**（Hard-Sharing 为共享特征，真值全 `1.00`）计算无偏线性 **CKA（Centered Kernel Alignment）**（$3 \times 3$ 任务对 × 4 Stage），并同步输出适配器残差增量 $\Delta F_t^{(s)}$ 的 `delta_stages` 作为解耦辅证，彻底杜绝拿中间隐变量 `u_t` 对比 Hard-Sharing 的口径错位。
 3. **跨任务视觉可解释性并排对比**：对测试集缺陷样本按类轮询采样输出 6 联图：`原图 | GT Mask+Box | Hard-Sharing 预测 | DC-MTNet 预测 | 分类支路 Grad-CAM | 分割支路 Haar 高频能量响应图`，直观呈现“分类看全局语义、分割扣微弱边缘”的解耦机理。
 4. **Failure Cases 自动挖掘**：按样本级 `Dice` 升序 / 漏检框数降序自动导出 Top-20 失败样本及元信息 JSON，支撑论文讨论章节的局限性深度剖析。
-5. **零训练成本 `STL-Seg + Mask 后处理（→Cls/Det）` 硬基线评测（`eval.py --seg-postproc-eval`）**：直接加载 `STL-Seg` 的 `best.pth`，基于分割前景概率图空间最大值算分类 `ROC-AUC/AP`、基于 `pred_mask` 前景存在性算分类 `Acc/Macro-F1`，并调用同款 `morph_box` 的 `extract_boxes_from_mask` 配合框内平均前景概率算检测 `mAP` 及含后处理的端到端 FPS，正面回应“派生标签为何不用强分割+后处理替代多任务”的审稿拷问。
+5. **零训练成本 `STL-Seg + Mask 后处理（→Cls/Det）` 硬基线评测（`eval.py --seg-postproc-eval`）**：直接加载 `STL-Seg` 的 `best.pth`，基于分割前景概率图空间最大值算分类 `ROC-AUC/AP`，分类硬判定统一对齐 `morph_cfg.min_area_px` 去噪（防止孤立单像素噪点把正常图误判为缺陷）；检测派生调用同款 `morph_box` 的 `extract_boxes_from_mask`，并仅对框内**预测为该类的前景像素**求概率均值作为框置信度（避免斜向细长缺陷被矩形框内海量背景像素稀释打分），同步统计含后处理的端到端 FPS，正面回应“派生标签为何不用强分割+后处理替代多任务”的审稿拷问。
 
 ### 6.3 Industrial-C 工业现场退化鲁棒性评测（`data/corruptions.py`）
 
@@ -354,12 +357,12 @@ $$\tilde{u}_t^{(s)} = u_t^{(s)} + \sum_{j \in \mathcal{T},\, j \neq t} \alpha_{j
 | 实验编号 | 实验模块 | 配置文件路径规划（`configs/experiments/`） | 数据集覆盖 | 骨干与方法矩阵 | 种子数 | 对应论文图/表 |
 | :---: | :--- | :--- | :--- | :--- | :---: | :--- |
 | **E1** | **SOTA 全面对比与跨骨干泛化** | `e1_sota_stl.yaml`<br>`e1_sota_mtl_arch.yaml`<br>`e1_sota_mtl_opt.yaml`<br>`e1_cross_backbone.yaml` | 4 核心集（NEU-Seg / MT / KolektorSDD2 / Severstal）+ 可选第 5 集（PKU-Market-PCB，双任务 `[cls, det]`） | **所有 E1 实验 `use_mask_guided_assign: false`（绝对公平）**<br>**STL 基线**：独立 ConvNeXt-Cls；UNet++ / DeepLabV3+ / SegFormer-B0；轻量 YOLO/FCOS-STL<br>**MTL 架构基线**（对应综述 §三(五)3）：Hard-Sharing、Cross-Stitch [50]、MTAN [49]、Residual Adapters [51]、Polyhistor-style [52]<br>**MTL 优化基线**（对应综述 §三(五)2）：Equal、UW [47]、GradNorm [48]、DWA [49]、PCGrad [45]、CAGrad<br>**跨骨干验证**：`ConvNeXt-Tiny` / `Swin-Tiny` / `ResNet34` / `MobileNetV3-Large` | 3 种子 `[42, 3407, 2026]` | 主结果大表（Table 1–3）+ $\Delta_m$ 汇总 |
-| **E2** | **精细消融与超参敏感性** | `e2_ablation_components.yaml`<br>`e2_ablation_attention.yaml`<br>`e2_ablation_tasks.yaml`<br>`e2_ablation_mask_assign.yaml`<br>`e2_sensitivity_pareto.yaml` | NEU-Seg + Magnetic Tile（核心消融）+ KolektorSDD2（复核） | **累加消融**：Hard-Sharing → `+Low-Rank` → `+Haar DWT` → `+Strip DWConv` → `+L_orth (W_up通道正交)` → `+GCTI` → `+LCGR` → `+UDW`<br>**掩码先验专项消融**：`use_mask_guided_assign: false` vs `true`<br>**注意力正面替换**：将 FODA 替换为 `SE` [23] / `ECA` [24] / `CBAM` [25] / `CA` / `SimAM`<br>**任务组合消融**：`[cls]`, `[seg]`, `[det]`, `[cls,seg]`, `[cls,det]`, `[seg,det]`, `[cls,seg,det]`<br>**超参敏感性**：$r \in \{8,16,32,64\}$、$\tau \in \{0.0,-0.05,-0.1,-0.2\}$、$\lambda_{\text{orth}} \in \{0, 0.01, 0.05, 0.1, 0.2\}$ | 3 种子（超参扫描可用主种子+关键点 3 种子） | 消融表（Table 4–5）+ 精度-参数帕累托图 |
+| **E2** | **精细消融与超参敏感性** | `e2_ablation_components.yaml`<br>`e2_ablation_attention.yaml`<br>`e2_ablation_tasks.yaml`<br>`e2_ablation_mask_assign.yaml`<br>`e2_sensitivity_pareto.yaml` | NEU-Seg + Magnetic Tile（核心消融）+ KolektorSDD2（复核） | **累加消融**：Hard-Sharing → `+Low-Rank` → `+Haar DWT` → `+Strip DWConv` → `+L_orth (W_up互正交+类内正交)` → `+GCTI` → `+LCGR` → `+RPW`<br>**掩码先验专项消融**：`use_mask_guided_assign: false` vs `true`<br>**注意力正面替换**：将 FODA 替换为 `SE` [23] / `ECA` [24] / `CBAM` [25] / `CA` / `SimAM`<br>**任务组合消融**：`[cls]`, `[seg]`, `[det]`, `[cls,seg]`, `[cls,det]`, `[seg,det]`, `[cls,seg,det]`<br>**超参敏感性**：$r \in \{8,16,32,64\}$、$\tau \in \{0.0,-0.05,-0.1,-0.2\}$、$\lambda_{\text{orth}} \in \{0, 0.01, 0.05, 0.1, 0.2\}$ | 3 种子（超参扫描可用主种子+关键点 3 种子） | 消融表（Table 4–5）+ 精度-参数帕累托图 |
 | **E3** | **核心机理量化诊断** | `e3_diagnostics.yaml` | NEU-Seg + Magnetic Tile + KolektorSDD2 | 1. Stage 1–4 梯度余弦曲线 & 冲突率（Hard-Sharing vs PCGrad vs LCGR）<br>2. Stage 1–4 跨任务 CKA 解耦相似度矩阵（Hard-Sharing vs +Adapter vs +FODA+$\mathcal{L}_{\text{orth}}$）<br>3. 门控交互系数 $\alpha_{j \to t}^{(s)}$ 演进分析 | 与 E1/E2 共用权重（零额外训练） | 机理核心图（Fig. 3–4） |
 | **E4** | **Industrial-C 退化鲁棒性评测** | `e4_industrial_c.yaml` | NEU-Seg + Magnetic Tile + KolektorSDD2 | 5 类退化 × 5 级强度，对比 `STL` vs `Hard-Sharing` vs `MTAN` vs `PCGrad` vs `DC-MTNet` | 3 种子权重纯推理评测 | 退化衰减曲线图（Fig. 5）+ mRR 汇总表 |
 | **E5** | **数据稀缺（少样本）与跨域迁移** | `e5_fewshot_ratio.yaml`<br>`e5_cross_domain.yaml` | 稀缺性：NEU-Seg & KolektorSDD2<br>跨域：`Severstal → NEU-Seg` | **标注比例**：10% / 25% / 50% / 100% 训练数据分层子集（同样固化于 `data/splits/`）<br>**跨域迁移**：Severstal 多任务预训练权重迁移微调至 NEU-Seg（vs ImageNet 预训练） | 3 种子 | 少样本曲线（Fig. 6）+ 跨域迁移表 |
 | **E6** | **推理效率与边缘部署基准** | `e6_efficiency_profile.yaml` | 标准输入 `256×256` & `512×512` & `256×1024` | 统一实测 `Params(M)`、`FLOPs(G)`、`Peak VRAM(MB)`、`FPS(Batch=1)`：对比“三套单任务模型串联” vs `Cross-Stitch` vs `MTAN` vs `DC-MTNet`（4 种骨干） | 单机同卡统一测速 | 效率部署表（Table 6） |
-| **E7** | **统计显著性、可视化与 Failure Cases** | `e7_stats_and_vis.yaml` | 全部 4 个数据集 | 1. 配对 `t-test` & `Wilcoxon` 显著性检验自动汇总脚本<br>2. 6 联可视化图（原图 / GT / Hard-Sharing / DC-MTNet / 分类 Grad-CAM / 分割 Haar 高频图）<br>3. Top-20 Failure Cases 专项剖析图板 | 全量 3 种子统计汇总 | 显著性星号标注 + 视觉对比图（Fig. 7）+ 失败案例图（Fig. 8） |
+| **E7** | **统计显著性、可视化与 Failure Cases** | `e7_stats_and_vis.yaml` | 全部 4 个数据集 | 1. 多种子 `Mean ± Std` + 样本级配对 `Wilcoxon`（`fg-Dice`，仅真实缺陷图）/ `McNemar`（`Cls` 多数投票）/ 1,000 次 `Bootstrap 95% CI` 自动汇总脚本<br>2. 6 联可视化图（原图 / GT / Hard-Sharing / DC-MTNet / 分类 Grad-CAM / 分割 Haar 高频图）<br>3. Top-20 Failure Cases 专项剖析图板 | 全量 3 种子 + 样本级统计汇总 | 显著性星号标注 + 视觉对比图（Fig. 7）+ 失败案例图（Fig. 8） |
 
 ---
 
@@ -378,7 +381,7 @@ $$\tilde{u}_t^{(s)} = u_t^{(s)} + \sum_{j \in \mathcal{T},\, j \neq t} \alpha_{j
 2. **混合精度、梯度累积与断点续训**：
    - 训练引擎默认开启 `torch.amp.autocast('cuda', dtype=torch.float16)`（支持 `bf16` 配置项）并原生支持 `train.grad_accum_steps`（例如 24 GB 云端卡训 Severstal `256×1024` 使用 `batch_size=4, grad_accum_steps=4` 等效 `BS=16`）。
    - **差异化训练轮次预算**：小中体量数据集（`NEU-Seg`、`KolektorSDD2`：100 Epochs；`Magnetic-Tile`、`PKU-Market-PCB`：120 Epochs），大样本宽幅数据集（`Severstal Steel`：50–60 Epochs，带 Cosine Annealing 与 5-Epoch Linear Warmup）。
-   - 每个 Epoch 保存 `last.pth`（含 `model`、`optimizer`、`scheduler`、`scaler`、`weighter`、`epoch`、`best_score`、`rng_state`）与 `best.pth`，支持 `--resume outputs/<exp>/last.pth` 断点无损续训。
+   - 每个 Epoch 保存 `last.pth`（含 `model`、`optimizer`、`scheduler`、`scaler`、`weighter`、`rectifier`、`epoch`、`best_score`、`rng_state` 与 `dataloader_generator_state`）与 `best.pth`，支持 `--resume outputs/<exp>/last.pth` 断点无损续训（不重放 Epoch 0 洗牌顺序）。
 3. **日志与产物结构**：每次实验自动写入独立目录 `outputs/<exp_name>/seed_<seed>/`，包含：
    - `config_resolved.yaml`（固化本次运行全部超参快照）
    - `metrics_epoch.csv`（全轮次全任务训练/验证指标）
@@ -388,7 +391,7 @@ $$\tilde{u}_t^{(s)} = u_t^{(s)} + \sum_{j \in \mathcal{T},\, j \neq t} \alpha_{j
 4. **本地 Dry-Run 验收门禁（后续编码阶段每写完模块必过）**：
    - `tests/test_mask_to_box.py`：合成细长斜向划痕、断裂裂纹、1 px 微噪点、空图掩码，验证形态学派框、去噪、合并与标签一致性；
    - `tests/test_backbones_and_foda.py`：4 骨干 × 3 分辨率（`256×256`、`512×512`、`256×1024`）× 7 种任务子集前向张量维度断言 + 参数占比 `<5%` 断言；
-   - `tests/test_loss_and_rectifier.py`：1-batch 虚拟张量（CPU & RTX 3050 Ti CUDA AMP）跑通前向 + `L_orth` + `UDW` + `LCGR` 分层反向传播与参数更新，断言无 `NaN/Inf`、各 Stage 梯度余弦日志正确产生、单步 `optimizer.step()` 后参数确实更新。
+   - `tests/test_loss_and_rectifier.py`：1-batch 虚拟张量（CPU & RTX 3050 Ti CUDA AMP）跑通前向 + `L_orth` + `RPW` + `LCGR` 分层反向传播与参数更新，断言无 `NaN/Inf`、各 Stage 梯度余弦日志正确产生、单步 `optimizer.step()` 后参数确实更新。
 
 ---
 
@@ -396,5 +399,5 @@ $$\tilde{u}_t^{(s)} = u_t^{(s)} + \sum_{j \in \mathcal{T},\, j \neq t} \alpha_{j
 
 - **Phase 1（数据与划分基础设施）**：实现 `utils/seed.py`、`utils/config.py`、`data/mask_to_box.py`、`scripts/generate_splits.py`、`data/datasets.py`、`data/corruptions.py` 及对应本地单元测试。
 - **Phase 2（核心模型与 FODA 架构）**：实现 `models/backbones/`（4 骨干）、`models/adapters/`（FODA + 2D Haar DWT/IDWT + Strip DWConv + $\mathcal{L}_{\text{orth}}$ + GCTI）、`models/heads/`（Cls + SegFPN + FCOSLite）、`models/mtl_net.py`，完成本地 1-batch 全组合 Dry-Run 校验。
-- **Phase 3（优化层、基线库与训练诊断引擎）**：实现 `losses/`、`optim/`（LCGR + UDW + PCGrad/CAGrad/UW/GradNorm/DWA）、`models/baselines/`（Cross-Stitch / MTAN / Residual Adapters / Polyhistor / 注意力替换）、`metrics/`、`engine/`（Trainer / Evaluator / Diagnostics），完成端到端 1-epoch 虚拟数据 Dry-Run。
+- **Phase 3（优化层、基线库与训练诊断引擎）**：实现 `losses/`、`optim/`（LCGR + RPW + PCGrad/CAGrad/UW/GradNorm/DWA）、`models/baselines/`（Cross-Stitch / MTAN / Residual Adapters / Polyhistor / 注意力替换）、`metrics/`、`engine/`（Trainer / Evaluator / Diagnostics），完成端到端 1-epoch 虚拟数据 Dry-Run。
 - **Phase 4（配置文件与 Featurize 云端交付）**：补齐 `configs/` 全部 YAML 与 `scripts/featurize/` 一键环境安装、数据划分、多实验批量运行与统计汇总脚本，上线 Featurize 启动首批 NEU-Seg & KolektorSDD2 实验。

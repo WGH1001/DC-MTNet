@@ -78,6 +78,7 @@ class FCOSDetectionLoss(nn.Module):
         self.cls_weight = float(cls_weight)
         self.reg_weight = float(reg_weight)
         self.ctr_weight = float(ctr_weight)
+        self.register_buffer("_ema_num_pos", torch.tensor(0.0, dtype=torch.float32))
 
     def forward(
         self,
@@ -124,7 +125,15 @@ class FCOSDetectionLoss(nn.Module):
         ctr_targets = assigned["ctr_targets"]  # (B, N_total)
 
         num_pos = int(pos_mask.sum().item())
-        denom = max(float(num_pos), 1.0)
+        if num_pos > 0:
+            if self.training:
+                with torch.no_grad():
+                    cur_ema = float(self._ema_num_pos.item())
+                    new_ema = float(num_pos) if cur_ema <= 0.0 else (0.9 * cur_ema + 0.1 * float(num_pos))
+                    self._ema_num_pos.fill_(new_ema)
+            denom = float(num_pos)
+        else:
+            denom = max(float(self._ema_num_pos.item()), float(batch_size), 1.0)
 
         # 1. Sigmoid Focal Loss over all spatial locations (works cleanly even when num_pos == 0)
         cls_t_onehot = torch.zeros_like(cls_flat)

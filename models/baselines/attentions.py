@@ -109,10 +109,11 @@ class SimAMBlock(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         _, _, h, w = x.shape
         n = max(h * w - 1, 1)
-        d = (x - x.mean(dim=(2, 3), keepdim=True)).pow(2)
+        x_f = x.float()
+        d = (x_f - x_f.mean(dim=(2, 3), keepdim=True)).pow(2)
         v = d.sum(dim=(2, 3), keepdim=True) / float(n)
         energy_inv = d / (4.0 * (v + self.e_lambda)) + 0.5
-        return x * torch.sigmoid(energy_inv)
+        return (x_f * torch.sigmoid(energy_inv)).to(dtype=x.dtype)
 
 
 ATTENTION_REGISTRY = {

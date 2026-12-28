@@ -427,20 +427,26 @@ class DiagnosticsEngine:
         out_dir = Path(save_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
+        def _safe_dice(rec: Dict[str, Any]) -> float:
+            val = rec.get("sample_fg_dice")
+            return 1.0 if val is None else float(val)
+
         ranked = sorted(
             per_sample_records,
-            key=lambda r: (float(r.get("sample_fg_dice", 1.0)), -int(r.get("missed_gt_boxes", 0))),
+            key=lambda r: (_safe_dice(r), -int(r.get("missed_gt_boxes", 0))),
         )[: int(top_k)]
 
         metadata_list: List[Dict[str, Any]] = []
         saved_images: List[str] = []
 
         for rank_idx, rec in enumerate(ranked):
+            raw_dice = rec.get("sample_fg_dice")
+            dice_val = None if raw_dice is None else float(raw_dice)
             meta_entry = {
                 "rank": rank_idx + 1,
                 "sample_id": rec.get("sample_id", f"idx_{rank_idx}"),
                 "image_rel_path": rec.get("image_rel_path", ""),
-                "sample_fg_dice": float(rec.get("sample_fg_dice", 1.0)),
+                "sample_fg_dice": dice_val,
                 "missed_gt_boxes": int(rec.get("missed_gt_boxes", 0)),
                 "num_gt_boxes": int(rec.get("num_gt_boxes", 0)),
                 "num_pred_boxes": int(rec.get("num_pred_boxes", 0)),
@@ -459,8 +465,9 @@ class DiagnosticsEngine:
                 axes[1].imshow(gt_vis)
                 axes[1].set_title("GT")
                 axes[2].imshow(pred_vis)
+                dice_label = f"{dice_val:.2f}" if dice_val is not None else "N/A"
                 axes[2].set_title(
-                    f"Pred (Dice={meta_entry['sample_fg_dice']:.2f}, Miss={meta_entry['missed_gt_boxes']})"
+                    f"Pred (Dice={dice_label}, Miss={meta_entry['missed_gt_boxes']})"
                 )
                 for ax in axes:
                     ax.axis("off")

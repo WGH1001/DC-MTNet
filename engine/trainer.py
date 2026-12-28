@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Production AMP Trainer with grad_accum_steps, LCGR/UDW integration, CSV/TB logging, and lossless --resume."""
+"""Production AMP Trainer with grad_accum_steps, LCGR/RPW integration, CSV/TB logging, and lossless --resume."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from models.backbones.base import STAGE_NAMES
 from optim.grad_rectifier import BaseGradRectifier
 from optim.task_weighting import BaseTaskWeighter, GradNormWeighter
 from utils.config import save_resolved_config
-from utils.seed import get_rng_state, set_rng_state
+from utils.seed import _to_cpu_byte_tensor, get_rng_state, set_rng_state
 
 
 def _build_adamw_param_groups(
@@ -219,9 +219,15 @@ class Trainer:
         }
         return moved
 
-    def save_checkpoint(self, path: Union[str, Path], epoch: int) -> Path:
+    def save_checkpoint(
+        self,
+        path: Union[str, Path],
+        epoch: int,
+        train_loader: Optional[DataLoader] = None,
+    ) -> Path:
         ckpt_path = Path(path)
         ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        dl_gen = getattr(train_loader, "generator", None) if train_loader is not None else None
         payload = {
             "epoch": int(epoch),
             "global_step": int(self.global_step),
@@ -234,13 +240,18 @@ class Trainer:
             "weighter_state_dict": self.weighter.state_dict(),
             "rectifier_state_dict": self.rectifier.state_dict(),
             "rng_state": get_rng_state(),
+            "dataloader_generator_state": dl_gen.get_state() if dl_gen is not None else None,
             "config": self.cfg,
         }
         torch.save(payload, ckpt_path)
         return ckpt_path
 
-    def resume(self, checkpoint_path: Union[str, Path]) -> int:
-        """Restore complete training state (model, optimizer, scheduler, scaler, weighter, RNG)."""
+    def resume(
+        self,
+        checkpoint_path: Union[str, Path],
+        train_loader: Optional[DataLoader] = None,
+    ) -> int:
+        """Restore complete training state (model, optimizer, scheduler, scaler, weighter, RNG, DataLoader shuffle)."""
         ckpt = torch.load(Path(checkpoint_path), map_location="cpu", weights_only=False)
         self.model.load_state_dict(ckpt["model_state_dict"])
         self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
@@ -257,6 +268,10 @@ class Trainer:
         self.start_epoch = int(ckpt["epoch"]) + 1
         if "rng_state" in ckpt and ckpt["rng_state"] is not None:
             set_rng_state(ckpt["rng_state"])
+        dl_gen_state = ckpt.get("dataloader_generator_state")
+        dl_gen = getattr(train_loader, "generator", None) if train_loader is not None else None
+        if dl_gen is not None and dl_gen_state is not None:
+            dl_gen.set_state(_to_cpu_byte_tensor(dl_gen_state))
         return self.start_epoch
 
     def train_one_epoch(self, train_loader: DataLoader, epoch: int) -> Tuple[Dict[str, float], Dict[str, float]]:
@@ -274,6 +289,11 @@ class Trainer:
 
         all_opt_params = [p for g in self.optimizer.param_groups for p in g["params"] if p.requires_grad]
 
+        win_raw_sums: Dict[str, float] = {t: 0.0 for t in self.tasks}
+        win_raw_counts: Dict[str, int] = {t: 0 for t in self.tasks}
+        win_det_pos: float = 0.0
+        win_has_det_pos_key: bool = False
+
         self.optimizer.zero_grad(set_to_none=True)
         for batch_idx, raw_batch in enumerate(train_loader):
             batch = self._move_batch_to_device(raw_batch)
@@ -289,8 +309,16 @@ class Trainer:
                 outputs = self.model(batch["images"], return_diagnostics=False)
                 raw_losses, loss_logs = self.loss_bundle(outputs, batch, self.model)
 
-            # RPW initial positive-batch loss scale anchoring
-            self.weighter.observe_step(raw_losses, loss_logs)
+            # Accumulate current grad-accumulation window raw losses & positive detection counts for RPW
+            for t in self.tasks:
+                if t in raw_losses:
+                    v_raw = float(raw_losses[t].detach().item())
+                    if math.isfinite(v_raw):
+                        win_raw_sums[t] += v_raw
+                        win_raw_counts[t] += 1
+            if "det_num_pos" in loss_logs and math.isfinite(float(loss_logs["det_num_pos"])):
+                win_det_pos += float(loss_logs["det_num_pos"])
+                win_has_det_pos_key = True
 
             # GradNorm baseline updates task weights wrt shared Stage 4 before main backward
             if isinstance(self.weighter, GradNormWeighter) and is_step_boundary:
@@ -317,11 +345,31 @@ class Trainer:
             )
 
             if is_step_boundary:
+                prev_scale = float(self.scaler.get_scale()) if self.scaler.is_enabled() else 1.0
                 self.scaler.unscale_(self.optimizer)
                 if self.clip_grad_norm > 0.0:
                     torch.nn.utils.clip_grad_norm_(all_opt_params, max_norm=self.clip_grad_norm)
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
+                new_scale = float(self.scaler.get_scale()) if self.scaler.is_enabled() else 1.0
+                step_not_skipped = (not self.scaler.is_enabled()) or (new_scale >= prev_scale)
+
+                if step_not_skipped:
+                    win_raw_losses = {
+                        t: torch.tensor(win_raw_sums[t] / float(win_raw_counts[t]), dtype=torch.float32)
+                        for t in self.tasks
+                        if win_raw_counts[t] > 0
+                    }
+                    win_logs: Optional[Dict[str, float]] = (
+                        {"det_num_pos": win_det_pos} if win_has_det_pos_key else None
+                    )
+                    self.weighter.observe_step(win_raw_losses, win_logs)
+
+                win_raw_sums = {t: 0.0 for t in self.tasks}
+                win_raw_counts = {t: 0 for t in self.tasks}
+                win_det_pos = 0.0
+                win_has_det_pos_key = False
+
                 self.optimizer.zero_grad(set_to_none=True)
                 self.global_step += 1
 
@@ -363,7 +411,7 @@ class Trainer:
         save_resolved_config(self.cfg, self.output_dir / "config_resolved.yaml")
 
         if resume_path is not None:
-            self.resume(resume_path)
+            self.resume(resume_path, train_loader=train_loader)
 
         metrics_csv = self.output_dir / "metrics_epoch.csv"
         grad_csv = self.output_dir / "grad_conflicts.csv"
@@ -403,9 +451,9 @@ class Trainer:
                 if comp_score > self.best_score:
                     self.best_score = comp_score
                     self.best_epoch = epoch + 1
-                    self.save_checkpoint(self.output_dir / "best.pth", epoch=epoch)
+                    self.save_checkpoint(self.output_dir / "best.pth", epoch=epoch, train_loader=train_loader)
 
-            self.save_checkpoint(self.output_dir / "last.pth", epoch=epoch)
+            self.save_checkpoint(self.output_dir / "last.pth", epoch=epoch, train_loader=train_loader)
             _append_csv_row(metrics_csv, row)
 
             if grad_logs:

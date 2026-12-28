@@ -131,6 +131,16 @@ for ds in "${CORE_DATASETS[@]}"; do
       run_train_guarded "e1_${ds}_${tag}" "${cfg}" "${ds_cfg}" "${ds_root}" "${seed}" \
         ${cs_ov[@]+"${cs_ov[@]}"}
     done
+    # Zero-training hard baseline: STL-Seg + morphological Mask->Cls/Det post-processing
+    seg_dir="${OUT_BASE}/e1_${ds}_stl_seg/seed_${seed}"
+    if [[ -f "${seg_dir}/best.pth" ]] && [[ -f "${seg_dir}/config_resolved.yaml" ]] && [[ ! -f "${seg_dir}/seg_postproc_summary.json" ]]; then
+      python3 eval.py \
+        --config "${seg_dir}/config_resolved.yaml" \
+        --checkpoint "${seg_dir}/best.pth" \
+        --data-root "${ds_root}" \
+        --output-dir "${seg_dir}" \
+        --seg-postproc-eval
+    fi
     run_train_guarded "e1_${ds}_dc_mtnet" "configs/experiments/e1_${ds}_dc_mtnet.yaml" "" "${ds_root}" "${seed}"
   done
   refresh_summary "E1_${ds}"

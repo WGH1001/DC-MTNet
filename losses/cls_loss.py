@@ -44,19 +44,29 @@ class ClassificationLoss(nn.Module):
             )
         elif self.cls_mode == "binary":
             logits_b = logits_f.reshape(-1, 1)
-            targets_b = targets.float().reshape(-1, 1)
+            raw_t = targets.float().reshape(-1, 1)
+            sample_w: Optional[torch.Tensor] = None
+            if self.pos_weight is not None:
+                pw = self.pos_weight.to(device=logits_b.device, dtype=torch.float32).reshape(1, -1)
+                sample_w = torch.where(raw_t > 0.5, pw.expand_as(raw_t), torch.ones_like(raw_t))
             if self.binary_label_smoothing > 0.0:
                 eps = self.binary_label_smoothing
-                targets_b = targets_b * (1.0 - eps) + 0.5 * eps
-            pw = self.pos_weight.to(device=logits_b.device, dtype=torch.float32) if self.pos_weight is not None else None
-            loss = F.binary_cross_entropy_with_logits(logits_b, targets_b, pos_weight=pw)
+                smooth_t = raw_t * (1.0 - eps) + 0.5 * eps
+            else:
+                smooth_t = raw_t
+            loss = F.binary_cross_entropy_with_logits(logits_b, smooth_t, weight=sample_w)
         elif self.cls_mode == "multilabel":
-            targets_m = targets.float()
+            raw_t = targets.float()
+            sample_w = None
+            if self.pos_weight is not None:
+                pw = self.pos_weight.to(device=logits_f.device, dtype=torch.float32).reshape(1, -1)
+                sample_w = torch.where(raw_t > 0.5, pw.expand_as(raw_t), torch.ones_like(raw_t))
             if self.binary_label_smoothing > 0.0:
                 eps = self.binary_label_smoothing
-                targets_m = targets_m * (1.0 - eps) + 0.5 * eps
-            pw = self.pos_weight.to(device=logits_f.device, dtype=torch.float32) if self.pos_weight is not None else None
-            loss = F.binary_cross_entropy_with_logits(logits_f, targets_m, pos_weight=pw)
+                smooth_t = raw_t * (1.0 - eps) + 0.5 * eps
+            else:
+                smooth_t = raw_t
+            loss = F.binary_cross_entropy_with_logits(logits_f, smooth_t, weight=sample_w)
         else:
             raise ValueError(f"Unsupported cls_mode: '{self.cls_mode}'")
 

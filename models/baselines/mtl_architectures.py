@@ -41,8 +41,7 @@ def _build_shared_heads(
     heads = nn.ModuleDict()
     if "cls" in tasks:
         heads["cls"] = ClsHead(
-            in_channels_s3=int(channels[2]),
-            in_channels_s4=int(channels[3]),
+            in_channels=channels,
             num_classes=num_cls_classes,
             hidden_dim=cls_hidden_dim,
             dropout=cls_dropout,

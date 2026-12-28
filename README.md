@@ -8,14 +8,14 @@
 
 ## 核心创新概览（与硕士文献综述定稿完全对齐）
 
-1. **架构层创新 — FODA 频域-方向感知轻量任务解耦适配器（Frequency-Orientation Decoupled Adapter）**
-   - 共享现代多尺度主干（可插拔支持 `ConvNeXt-Tiny`、`Swin-Tiny`、`ResNet34`、`MobileNetV3-Large`），在 Stage 1–4 挂载低秩瓶颈任务专属适配器（3 任务总新增参数严格控制在主干的 **5% 以内**：`ConvNeXt-Tiny 1.50%`、`Swin-Tiny 1.51%`、`ResNet34 1.52%`、`MobileNetV3-Large@r16 4.79%`）。
-   - **非对称双域物理特化**：分类支路强化低频全局语义聚合与通道重标定；分割/检测支路融合**无参可微 2D Haar 小波高频提取（DWT/IDWT）**与**水平/垂直大核条带深度卷积（Strip Depthwise Conv）**，定向捕捉细长划痕与低对比度微裂纹。
-   - 引入**跨任务通道子空间权重正交正则化**（$\mathcal{L}_{\text{orth}}=\|\tilde{W}_{\text{up},i}^\top \tilde{W}_{\text{up},j}\|_F^2 / r_s^2$，仅作用于适配器升维基矩阵、对共享骨干零梯度污染）与**低秩轻量门控跨任务交互模块**（GCTI）。
+1. **架构层创新 — 三任务非对称 FODA 频域-方向感知轻量解耦适配器（Frequency-Orientation Decoupled Adapter）**
+   - 共享现代多尺度主干（可插拔支持 `ConvNeXt-Tiny`、`Swin-Tiny`、`ResNet34`、`MobileNetV3-Large`），在 Stage 1–4 挂载通道容量钳位（$|\mathcal{T}| r_s \le C_s$）的低秩瓶颈任务专属适配器（3 任务 + GCTI 总新增参数严格控制在主干的 **5% 以内**：`ConvNeXt-Tiny 1.43%`、`Swin-Tiny 1.44%`、`ResNet34 1.33%`、`MobileNetV3-Large@r16 4.40%`），配合全 4 阶段融合 `ClsHead` 确保 Stage 1–4 全参数有效反向传播。
+   - **三任务物理结构特化**：`cls` 支路采用 `SemanticAwareAdapter` 强化低频全局语义与通道重标定；`seg` 支路采用 `FODASegAdapter` 融合**无参可微 2D Haar 小波高频提取（DWT/IDWT）**与**多尺度局部深度卷积**聚焦精细边界；`det` 支路采用 `FODADetAdapter` 融合**大核条带深度卷积（Strip DWConv）**与**轴向坐标位置池化**捕捉细长划痕跨度与实例中心。
+   - 引入**跨任务互正交 + 任务内满秩列正交正则化**（$\mathcal{L}_{\text{orth}}$，按 $r_s$ 归一化并引入 $\|\tilde{W}_{\text{up},t}^\top \tilde{W}_{\text{up},t} - I_{r_s}\|_F^2$ 封堵 1D 秩坍缩，仅作用于适配器 `W_up`、对共享骨干零梯度污染）与**低秩轻量门控跨任务交互模块**（GCTI）。
 
-2. **优化层创新 — 分层冲突感知梯度矫正（LCGR）与解耦不确定性-难易度动态加权（UDW）**
+2. **优化层创新 — 分层冲突感知梯度矫正（LCGR）与相对进度动态加权（RPW）**
    - 按骨干 Stage 1–4 独立度量共享参数上的任务梯度余弦相似度，完整记录各层冲突率与余弦曲线；仅在显著冲突阶段触发法平面投影并施加**幅值保持缩放（Magnitude-Preserving Scaling）**，原生支持 `grad_accum_steps` 与近零/非有限梯度安全防护。
-   - 修正后的 UDW 目标函数将 detached $\beta_t(e)$ 置于外层 $\mathcal{L}_{\text{UDW}} = \sum_t \beta_t(e)\left(\frac{1}{2}e^{-s_t^{\text{clip}}}\mathcal{L}_t + \frac{1}{2}s_t^{\text{clip}}\right)$，确保 $s_t$ 专注任务量纲归一化而不抵消收敛速率调制，配合全无缺陷 Batch 零 `NaN` 安全的 `Focal + SoftDice` 与 `Focal + CIoU + Center-ness` 损失。
+   - **相对进度动态加权（RPW）**：在无溢出优化器更新边界按同分布采样锚定各任务前 8 个有效步初始损失 $\bar{\mathcal{L}}_t^{(0)}$（全负检测窗口仅跳过 `det`，保留 `cls`/`seg` 全分布统计），按归一化剩余损失 EMA $d_t(e)=\text{EMA}(\bar{\mathcal{L}}_t^{\text{valid}}(e-1)/\bar{\mathcal{L}}_t^{(0)})$ 钳位重归一化生成权重 $w_t(e) \in [0.25, 2.0]$，天然抑制先饱和的分类过拟合任务、向收敛较慢的分割/检测倾斜；配合样本权重解耦平滑的 `ClassificationLoss`、全负 Batch 防 `NaN` 的 `Focal + SoftDice` 与中心度加权 / `_ema_num_pos` 稳态 `FCOSDetectionLoss`。
 
 ---
 
@@ -27,9 +27,9 @@ DC-MTNet/
 ├── README.md                  # 项目概览、本地测试与 Featurize 上云实操手册
 ├── requirements.txt           # 跨平台依赖清单
 ├── train.py                   # 统一训练 CLI（支持 --override / --dataset-config / --resume / --init-from / --dry-run）
-├── eval.py                    # 统一评测 CLI（标准测试 / E4 --industrial-c / E6 --profile fvcore）
-├── diagnose.py                # E3/E7 机理诊断 CLI（梯度冲突曲线 / 4阶段 CKA / 6联图 / Top-20 Failure Cases）
-├── aggregate_results.py       # 多种子汇总 CLI（Mean±Std / 同骨干 STL Delta_m / 配对 t-test & Wilcoxon / CSV+MD+LaTeX）
+├── eval.py                    # 统一评测 CLI（标准测试 / --seg-postproc-eval / E4 --industrial-c / E6 --profile fvcore）
+├── diagnose.py                # E3/E7 机理诊断 CLI（梯度冲突曲线 / 4阶段同口径 CKA / 6联图 / Top-20 Failure Cases）
+├── aggregate_results.py       # 多种子汇总 CLI（Mean±Std / 同骨干 STL Delta_m / 样本级 Wilcoxon+McNemar+Bootstrap 95% CI / --min-seeds / CSV+MD+LaTeX）
 ├── configs/
 │   ├── train_defaults.yaml    # 共享训练/优化/AMP 默认配置
 │   ├── datasets/              # 5 个工业数据集配置（NEU-Seg / MT / KolektorSDD2 / Severstal / PKU-Market-PCB）
@@ -47,7 +47,7 @@ DC-MTNet/
 │   ├── baselines/             # Hard-Sharing / Cross-Stitch / MTAN / Residual Adapters / Polyhistor / SE/ECA/CBAM/CA/SimAM
 │   └── mtl_net.py             # YAML 驱动的顶层多任务封装网络
 ├── losses/                    # ClassificationLoss / SegmentationLoss / FCOSDetectionLoss / MultiTaskLossBundle
-├── optim/                     # LCGR / PCGrad / CAGrad / UDW / Equal / UW / DWA / GradNorm
+├── optim/                     # LCGR / PCGrad / CAGrad / RPW / Equal / UW / DWA / GradNorm
 ├── metrics/                   # 分类 / 分割（fg_iou 防背景虚高）/ 检测（静默 pycocotools）/ Delta_m / 统计检验
 ├── engine/                    # AMP Trainer（无损 --resume）/ Evaluator / DiagnosticsEngine
 ├── utils/                     # 确定性种子 / pathlib 配置加载 / fvcore 效率测速
@@ -100,7 +100,7 @@ bash scripts/featurize/prepare_data.sh --zip-dir /home/featurize/data --data-roo
 ### 第 3 步：低成本 Wave 1 快验波（NEU-Seg + KolektorSDD2，单种子 42）
 
 ```bash
-# 跑通 STL(cls/seg/det) + Hard-Sharing + PCGrad + DC-MTNet + E3 机理诊断 + 汇总表（含 Delta_m）
+# 跑通 STL(cls/seg/det) + STL-Seg后处理(->Cls/Det) + 2x2因子对照 + E3 机理诊断 + 样本级统计汇总表（含 Delta_m）
 bash scripts/featurize/run_wave1_validate.sh
 ```
 运行完成后查看 `outputs/summary_wave1/paper_table.md` 与 `outputs/wave1_diagnostics_neu_seg/` 下的梯度冲突曲线、CKA 矩阵和 6 联可视化图；确认 $\Delta_m > 0$ 与机理曲线符合预期后启动 Wave 2。
@@ -123,7 +123,7 @@ python train.py \
   --data-root /home/featurize/data/KolektorSDD2 \
   --override experiment.name=e1_kolektor_sdd2_opt_pcgrad train.seed=3407
 
-# 2. 断点无损续训（恢复模型、优化器、调度器、GradScaler、UDW 历史与 LCGR 洗牌 RNG）
+# 2. 断点无损续训（恢复模型、优化器、调度器、GradScaler、RPW 锚点/同分布状态、DataLoader 洗牌与 LCGR RNG）
 python train.py --config outputs/<exp>/seed_42/config_resolved.yaml --resume outputs/<exp>/seed_42/last.pth
 
 # 3. E5 跨域迁移（Severstal -> NEU-Seg，自动跳过类别数不匹配的任务头层）
@@ -150,7 +150,7 @@ python diagnose.py \
              DC-MTNet=outputs/e1_neu_seg_dc_mtnet/seed_42/grad_conflicts.csv \
   --data-root /home/featurize/data/NEU-Seg
 
-# 6. 多随机种子自动汇总（导出 JSON / CSV / Markdown / booktabs LaTeX 论文表格）
+# 6. 多随机种子自动汇总（导出 JSON / CSV / Markdown / booktabs LaTeX；Wave 2 可加 --min-seeds 3 过滤单种子摸底行）
 python aggregate_results.py --outputs-dir outputs --save-dir outputs/summary --seeds 42 3407 2026
 ```
 
@@ -161,5 +161,6 @@ python aggregate_results.py --outputs-dir outputs --save-dir outputs/summary --s
 - [x] **Phase 0**：对齐文献综述定稿，完成项目骨架与 [`DESIGN.md`](./DESIGN.md) 设计规范
 - [x] **Phase 1**：统一数据管线（5 数据集真实压缩包只读核验、形态学派框、11 份固定划分 JSON、Industrial-C 与单元测试）
 - [x] **Phase 2**：四大骨干接口 + FODA 适配器（2D Haar DWT + Strip DWConv + $W_{\text{up}}$ 通道子空间正交 + GCTI）+ 三任务解码头 + RTX 3050 Ti AMP Dry-Run
-- [x] **Phase 3**：三任务不平衡感知损失（含全无缺陷 Batch 防护）+ 分层冲突梯度矫正（LCGR，支持 `grad_accum_steps`）+ 修正公式 UDW + SOTA 架构/注意力/优化基线库 + 全指标/统计检验 + 无损 `--resume` AMP 训练/评测/机理诊断引擎
+- [x] **Phase 3**：三任务不平衡感知损失（含全无缺陷 Batch 防护）+ 分层冲突梯度矫正（LCGR，支持 `grad_accum_steps`）+ 动态任务加权（RPW / Equal / UW / DWA / GradNorm）+ SOTA 架构/注意力/优化基线库 + 全指标/统计检验 + 无损 `--resume` AMP 训练/评测/机理诊断引擎
 - [x] **Phase 4**：`fg_iou` 选模加固与 `det_eval_backend` 留痕 + 4 大标准化 CLI（`train.py`/`eval.py`/`diagnose.py`/`aggregate_results.py`）+ 48 份 `E1–E7` 零悬空 YAML 矩阵 + Featurize 云端一键部署/波次执行脚本与端到端闭环验收
+- [x] **Phase 5**：SCI 一区审稿硬伤全面加固（三任务非对称 FODA + 通道钳位与类内正交 $\mathcal{L}_{\text{orth}}$ + 全 4 阶段 `ClsHead` + 同分布 `RPW` + 解耦平滑 `ClassificationLoss` + `_ema_num_pos` `FCOSDetectionLoss` + 同口径 CKA + 零训练 `STL-Seg+后处理` 硬基线 + 样本级 Wilcoxon/McNemar/Bootstrap 95% CI + 无损 DataLoader 洗牌续训）

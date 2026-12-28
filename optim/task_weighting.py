@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Task weighting strategies: Innovation 2 UDW + Equal, UW, DWA, and GradNorm baselines."""
+"""Task weighting strategies: Innovation 2 RPW + Equal, UW, DWA, and GradNorm baselines."""
 
 from __future__ import annotations
 
@@ -297,12 +297,21 @@ class RelativeProgressWeighter(BaseTaskWeighter):
         raw_losses: Dict[str, torch.Tensor],
         loss_logs: Optional[Dict[str, float]] = None,
     ) -> None:
-        """Accumulate valid positive-batch steps for both initial anchoring and same-distribution epoch averages."""
-        if "det" in self.tasks and loss_logs is not None and "det_num_pos" in loss_logs:
-            if float(loss_logs["det_num_pos"]) <= 0.0:
-                return
+        """Accumulate valid steps for both initial anchoring and same-distribution epoch averages.
+
+        When ``det`` is active and ``det_num_pos <= 0`` (all-negative batch), only ``t == "det"``
+        is skipped so ``cls`` and ``seg`` retain full-distribution statistics.
+        """
+        skip_det = (
+            ("det" in self.tasks)
+            and (loss_logs is not None)
+            and ("det_num_pos" in loss_logs)
+            and (float(loss_logs["det_num_pos"]) <= 0.0)
+        )
 
         for t in self.tasks:
+            if t == "det" and skip_det:
+                continue
             if t not in raw_losses:
                 continue
             val = float(raw_losses[t].detach().item())

@@ -328,13 +328,21 @@ def compute_sample_level_significance(
         return out
 
     # 1) Segmentation per-image fg-Dice: paired Wilcoxon + Bootstrap 95% CI
+    #    Strictly exclude defect-free normal images when `has_fg_gt` is recorded and skip None values
     dice_ref: List[float] = []
     dice_oth: List[float] = []
     for sid in common_ids:
-        v_r = ref_map[sid].get("sample_fg_dice")
-        v_o = oth_map[sid].get("sample_fg_dice")
+        r_rec = ref_map[sid]
+        o_rec = oth_map[sid]
+        if "has_fg_gt" in r_rec or "has_fg_gt" in o_rec:
+            if not (bool(r_rec.get("has_fg_gt", False)) and bool(o_rec.get("has_fg_gt", False))):
+                continue
+        v_r = r_rec.get("sample_fg_dice")
+        v_o = o_rec.get("sample_fg_dice")
         if (
-            isinstance(v_r, (int, float))
+            v_r is not None
+            and v_o is not None
+            and isinstance(v_r, (int, float))
             and isinstance(v_o, (int, float))
             and math.isfinite(float(v_r))
             and math.isfinite(float(v_o))

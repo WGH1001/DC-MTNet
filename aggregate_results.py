@@ -88,6 +88,7 @@ def _aggregate_e4_industrial_c(
     out_root: Path,
     save_root: Path,
     seed_set: Optional[set],
+    min_seeds: int = 1,
 ) -> Tuple[List[Dict[str, Any]], Path, Path]:
     """Scan industrial_c_summary.json files and export multi-seed mRR CSV & Markdown tables."""
     ic_files = sorted(out_root.rglob("industrial_c_summary.json"))
@@ -143,8 +144,11 @@ def _aggregate_e4_industrial_c(
         }
         groups.setdefault((dataset, exp_name), []).append({"seed": seed_val, "metrics": metrics})
 
+    min_s = max(1, int(min_seeds))
     e4_entries: List[Dict[str, Any]] = []
     for (dataset, exp_name), runs in sorted(groups.items()):
+        if len(runs) < min_s:
+            continue
         runs.sort(key=lambda r: r["seed"])
         agg = summarize_multiseed([r["metrics"] for r in runs])
         e4_entries.append(
@@ -321,7 +325,8 @@ def _load_merged_per_sample(
     """Load & merge per_sample_eval.json across matched seeds without pseudo-replication.
 
     Continuous sample_fg_dice is averaged across matched seeds per sample_id; binary cls_correct
-    uses the canonical first matched seed so sample count N equals the true test split size.
+    uses majority voting across all matched seeds (identically preserving the single value when
+    only 1 seed is matched), and has_fg_gt is passed through when present.
     """
     valid_seeds = [s for s in sorted(seeds) if s in per_sample_by_seed and per_sample_by_seed[s].is_file()]
     if not valid_seeds:
@@ -341,22 +346,34 @@ def _load_merged_per_sample(
         return []
 
     common_ids = sorted(set.intersection(*(set(by_seed[s].keys()) for s in loaded_seeds)))
-    canon_seed = loaded_seeds[0]
     merged: List[Dict[str, Any]] = []
     for sid in common_ids:
         dice_vals = [
             float(by_seed[s][sid]["sample_fg_dice"])
             for s in loaded_seeds
             if isinstance(by_seed[s][sid].get("sample_fg_dice"), (int, float))
+            and not isinstance(by_seed[s][sid].get("sample_fg_dice"), bool)
             and math.isfinite(float(by_seed[s][sid]["sample_fg_dice"]))
         ]
-        merged.append(
-            {
-                "sample_id": sid,
-                "sample_fg_dice": (sum(dice_vals) / float(len(dice_vals))) if dice_vals else None,
-                "cls_correct": by_seed[canon_seed][sid].get("cls_correct"),
-            }
-        )
+        cls_vals = [
+            bool(by_seed[s][sid]["cls_correct"])
+            for s in loaded_seeds
+            if by_seed[s][sid].get("cls_correct") is not None
+        ]
+        cls_voted: Optional[bool] = (sum(cls_vals) > (len(cls_vals) / 2.0)) if cls_vals else None
+        rec_out: Dict[str, Any] = {
+            "sample_id": sid,
+            "sample_fg_dice": (sum(dice_vals) / float(len(dice_vals))) if dice_vals else None,
+            "cls_correct": cls_voted,
+        }
+        fg_flags = [
+            bool(by_seed[s][sid]["has_fg_gt"])
+            for s in loaded_seeds
+            if "has_fg_gt" in by_seed[s][sid] and by_seed[s][sid]["has_fg_gt"] is not None
+        ]
+        if fg_flags:
+            rec_out["has_fg_gt"] = any(fg_flags)
+        merged.append(rec_out)
     return merged
 
 
@@ -365,6 +382,7 @@ def aggregate_outputs(
     save_dir: Path,
     seeds_filter: Optional[Sequence[int]] = (42, 3407, 2026),
     reference_method: Optional[str] = None,
+    min_seeds: int = 1,
 ) -> Dict[str, Any]:
     """Scan test_summary.json / seg_postproc_summary.json files and export JSON, CSV, MD, LaTeX & E4/E6 tables."""
     out_root = Path(outputs_dir).resolve()
@@ -420,7 +438,10 @@ def aggregate_outputs(
     # (dataset, backbone) -> {task: mean_primary_score}
     stl_refs: Dict[Tuple[str, str], Dict[str, float]] = {}
 
+    min_s = max(1, int(min_seeds))
     for (dataset, backbone, exp_name, tasks_key), runs in sorted(groups.items()):
+        if len(runs) < min_s:
+            continue
         runs.sort(key=lambda r: r["seed"])
         agg = summarize_multiseed([r["metrics"] for r in runs])
         tasks = runs[0]["tasks"]
@@ -568,7 +589,9 @@ def aggregate_outputs(
         e.pop("_per_sample_paths", None)
 
     # Aggregate E4 (Industrial-C) and E6 (Efficiency Profiling) artifacts
-    e4_entries, e4_csv_path, e4_md_path = _aggregate_e4_industrial_c(out_root, save_root, seed_set)
+    e4_entries, e4_csv_path, e4_md_path = _aggregate_e4_industrial_c(
+        out_root, save_root, seed_set, min_seeds=min_s
+    )
     e6_profiles, e6_csv_path, e6_md_path = _aggregate_e6_efficiency(out_root, save_root)
 
     # 1. Save full structured JSON
@@ -798,6 +821,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional experiment name to use as reference for paired significance tests.",
     )
+    parser.add_argument(
+        "--min-seeds",
+        type=int,
+        default=1,
+        help="Minimum number of completed seeds required to include an experiment group (default: 1).",
+    )
     return parser
 
 
@@ -810,6 +839,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         save_dir=Path(args.save_dir),
         seeds_filter=seeds_filter,
         reference_method=args.reference_method,
+        min_seeds=args.min_seeds,
     )
 
 
