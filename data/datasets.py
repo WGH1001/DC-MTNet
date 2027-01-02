@@ -23,6 +23,8 @@ from data.mask_to_box import (
 )
 from data.parsers import BaseFileSource, open_file_source, verify_split_integrity
 
+cv2.setNumThreads(0)
+
 os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
 try:
     import albumentations as A

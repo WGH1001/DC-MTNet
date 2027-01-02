@@ -12,8 +12,12 @@ import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
+import torch.multiprocessing as mp
 import torch.nn as nn
 from torch.utils.data import DataLoader
+
+if "file_system" in mp.get_all_sharing_strategies():
+    mp.set_sharing_strategy("file_system")
 
 REPO_ROOT = Path(__file__).resolve().parent
 if str(REPO_ROOT) not in sys.path:
@@ -194,6 +198,8 @@ def build_dataloaders(
             collate_fn=multitask_collate_fn,
             worker_init_fn=seed_worker if num_workers > 0 else None,
             generator=make_generator(seed + idx) if is_train else None,
+            persistent_workers=(num_workers > 0),
+            timeout=180 if num_workers > 0 else 0,
         )
     return loaders
 
